@@ -1,0 +1,300 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use surrealdb::Surreal;
+use surrealdb::engine::local::{Db, SurrealKv};
+use surrealdb::types::{RecordId, SurrealValue, Value};
+
+use crate::model::{ChunkRecord, EmbeddingRecord, FileRecord, FileSummary, StatusReport};
+
+pub type Client = Surreal<Db>;
+
+pub struct Database {
+    pub client: Client,
+    pub generation: String,
+}
+
+impl Database {
+    pub async fn open_active(data_dir: &Path, lock_timeout_secs: u64) -> Result<Self> {
+        let generation = active_generation(data_dir)?;
+        Self::open_generation(data_dir, &generation, lock_timeout_secs).await
+    }
+
+    pub async fn open_or_create_active(data_dir: &Path, lock_timeout_secs: u64) -> Result<Self> {
+        let generation = ensure_active_generation(data_dir)?;
+        Self::open_generation(data_dir, &generation, lock_timeout_secs).await
+    }
+
+    pub async fn create_generation(data_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(data_dir.join("generations"))?;
+        let generation = format!("gen-{}", now_ms());
+        Self::open_generation(data_dir, &generation, 0).await
+    }
+
+    async fn open_generation(
+        data_dir: &Path,
+        generation: &str,
+        lock_timeout_secs: u64,
+    ) -> Result<Self> {
+        let db_path = generation_db_path(data_dir, generation);
+        fs::create_dir_all(&db_path)?;
+        let location = db_path.to_string_lossy().into_owned();
+        let started = Instant::now();
+        let timeout = Duration::from_secs(lock_timeout_secs);
+        let client = loop {
+            match Surreal::new::<SurrealKv>(location.clone()).await {
+                Ok(client) => break client,
+                Err(error) if database_is_locked(&error) && started.elapsed() < timeout => {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "cannot open embedded SurrealDB after waiting {}s",
+                            started.elapsed().as_secs()
+                        )
+                    });
+                }
+            }
+        };
+        client.use_ns("bunbup").use_db("main").await?;
+        let database = Self {
+            client,
+            generation: generation.to_string(),
+        };
+        database.ensure_schema().await?;
+        Ok(database)
+    }
+
+    async fn ensure_schema(&self) -> Result<()> {
+        let schema = r#"
+            DEFINE ANALYZER IF NOT EXISTS bunbup_analyzer
+                TOKENIZERS blank, class, camel, punct
+                FILTERS lowercase;
+
+            DEFINE INDEX IF NOT EXISTS file_path_unique ON TABLE file FIELDS path UNIQUE;
+            DEFINE INDEX IF NOT EXISTS file_name_fts ON TABLE file FIELDS name_fts
+                FULLTEXT ANALYZER bunbup_analyzer BM25 HIGHLIGHTS;
+            DEFINE INDEX IF NOT EXISTS file_dir_fts ON TABLE file FIELDS dir_fts
+                FULLTEXT ANALYZER bunbup_analyzer BM25 HIGHLIGHTS;
+            DEFINE INDEX IF NOT EXISTS file_metadata_fts ON TABLE file FIELDS metadata_fts
+                FULLTEXT ANALYZER bunbup_analyzer BM25 HIGHLIGHTS;
+            DEFINE INDEX IF NOT EXISTS chunk_text_fts ON TABLE chunk FIELDS fts_text
+                FULLTEXT ANALYZER bunbup_analyzer BM25 HIGHLIGHTS;
+            DEFINE INDEX IF NOT EXISTS identity_vector_hnsw ON TABLE identity_embedding FIELDS vector
+                HNSW DIMENSION 384 TYPE F32 DIST COSINE;
+            DEFINE INDEX IF NOT EXISTS chunk_vector_hnsw ON TABLE chunk_embedding FIELDS vector
+                HNSW DIMENSION 384 TYPE F32 DIST COSINE;
+        "#;
+        self.client.query(schema).await?.check()?;
+        Ok(())
+    }
+
+    pub async fn upsert_file(&self, file: &FileRecord) -> Result<()> {
+        let _: Option<Value> = self
+            .client
+            .upsert(RecordId::new("file", file.file_id.clone()))
+            .content(file.clone())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn replace_file_children(
+        &self,
+        file_id: &str,
+        chunks: &[ChunkRecord],
+        identity_embedding: Option<&EmbeddingRecord>,
+        chunk_embeddings: &[EmbeddingRecord],
+    ) -> Result<()> {
+        self.client
+            .query(
+                "DELETE chunk WHERE file_id = $file_id; \
+                 DELETE identity_embedding WHERE file_id = $file_id; \
+                 DELETE chunk_embedding WHERE file_id = $file_id;",
+            )
+            .bind(("file_id", file_id.to_string()))
+            .await?
+            .check()?;
+
+        for chunk in chunks {
+            let _: Option<Value> = self
+                .client
+                .upsert(RecordId::new("chunk", chunk.chunk_id.clone()))
+                .content(chunk.clone())
+                .await?;
+        }
+        if let Some(embedding) = identity_embedding {
+            let _: Option<Value> = self
+                .client
+                .upsert(RecordId::new(
+                    "identity_embedding",
+                    embedding.embedding_id.clone(),
+                ))
+                .content(embedding.clone())
+                .await?;
+        }
+        for embedding in chunk_embeddings {
+            let _: Option<Value> = self
+                .client
+                .upsert(RecordId::new(
+                    "chunk_embedding",
+                    embedding.embedding_id.clone(),
+                ))
+                .content(embedding.clone())
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn remove_file(&self, file_id: &str) -> Result<()> {
+        self.client
+            .query(
+                "DELETE chunk WHERE file_id = $file_id; \
+                 DELETE identity_embedding WHERE file_id = $file_id; \
+                 DELETE chunk_embedding WHERE file_id = $file_id; \
+                 DELETE type::record('file', $file_id);",
+            )
+            .bind(("file_id", file_id.to_string()))
+            .await?
+            .check()?;
+        Ok(())
+    }
+
+    pub async fn mark_file_seen(
+        &self,
+        file_id: &str,
+        size: u64,
+        modified_ns: u64,
+        pipeline_signature: &str,
+        seen_at_ms: u64,
+    ) -> Result<()> {
+        self.client
+            .query(
+                "UPDATE type::record('file', $file_id) SET \
+                    size = $size, \
+                    modified_ns = $modified_ns, \
+                    pipeline_signature = $pipeline_signature, \
+                    last_seen_at_ms = $seen_at_ms;",
+            )
+            .bind(("file_id", file_id.to_string()))
+            .bind(("size", size))
+            .bind(("modified_ns", modified_ns))
+            .bind(("pipeline_signature", pipeline_signature.to_string()))
+            .bind(("seen_at_ms", seen_at_ms))
+            .await?
+            .check()?;
+        Ok(())
+    }
+
+    pub async fn list_files(&self) -> Result<Vec<FileSummary>> {
+        let mut response = self
+            .client
+            .query(
+                "SELECT file_id, path, name, tags, cache_path, content_hash, pipeline_signature, size, modified_ns, last_seen_at_ms FROM file",
+            )
+            .await?;
+        Ok(response.take(0)?)
+    }
+
+    pub async fn get_file(&self, file_id: &str) -> Result<Option<FileSummary>> {
+        let file: Option<FileSummary> = self
+            .client
+            .select(RecordId::new("file", file_id.to_string()))
+            .await?;
+        Ok(file)
+    }
+
+    pub async fn status(&self) -> Result<StatusReport> {
+        Ok(StatusReport {
+            generation: self.generation.clone(),
+            files: self.count("file").await?,
+            chunks: self.count("chunk").await?,
+            identity_embeddings: self.count("identity_embedding").await?,
+            content_embeddings: self.count("chunk_embedding").await?,
+        })
+    }
+
+    async fn count(&self, table: &str) -> Result<usize> {
+        #[derive(Deserialize, SurrealValue)]
+        struct Count {
+            count: usize,
+        }
+        let query = format!("SELECT count() AS count FROM {table} GROUP ALL");
+        let mut response = self.client.query(query).await?;
+        let rows: Vec<Count> = response.take(0)?;
+        Ok(rows.first().map(|row| row.count).unwrap_or(0))
+    }
+}
+
+fn database_is_locked(error: &surrealdb::Error) -> bool {
+    let message = error.to_string();
+    message.contains("LOCK") && message.contains("locked by another process")
+}
+
+pub fn promote_generation(data_dir: &Path, generation: &str) -> Result<()> {
+    let generation_path = generation_db_path(data_dir, generation);
+    if !generation_path.exists() {
+        bail!("generation does not exist: {generation}");
+    }
+    fs::create_dir_all(data_dir)?;
+    let temporary = data_dir.join("ACTIVE.tmp");
+    fs::write(&temporary, generation)?;
+    fs::rename(&temporary, data_dir.join("ACTIVE"))?;
+    Ok(())
+}
+
+pub fn active_generation(data_dir: &Path) -> Result<String> {
+    let path = data_dir.join("ACTIVE");
+    let generation = fs::read_to_string(&path)
+        .with_context(|| format!("no active index; run `bunbup index` ({})", path.display()))?;
+    Ok(generation.trim().to_string())
+}
+
+fn ensure_active_generation(data_dir: &Path) -> Result<String> {
+    match active_generation(data_dir) {
+        Ok(generation) => Ok(generation),
+        Err(_) => {
+            fs::create_dir_all(data_dir.join("generations"))?;
+            let generation = format!("gen-{}", now_ms());
+            fs::create_dir_all(generation_db_path(data_dir, &generation))?;
+            promote_generation(data_dir, &generation)?;
+            Ok(generation)
+        }
+    }
+}
+
+fn generation_db_path(data_dir: &Path, generation: &str) -> PathBuf {
+    data_dir.join("generations").join(generation).join("db")
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waits_for_another_process_style_database_lock() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let first = Database::open_or_create_active(temporary.path(), 0).await?;
+        let path = temporary.path().to_path_buf();
+        let started = Instant::now();
+        let waiting = tokio::spawn(async move { Database::open_active(&path, 2).await });
+
+        std::thread::sleep(Duration::from_millis(300));
+        drop(first);
+        let second = waiting.await??;
+
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        drop(second);
+        Ok(())
+    }
+}

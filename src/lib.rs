@@ -1,0 +1,13 @@
+pub mod cli;
+pub mod commands;
+pub mod config;
+pub mod database;
+pub mod embedding;
+pub mod extractor;
+pub mod indexer;
+pub mod install;
+pub mod llm;
+pub mod model;
+pub mod search;
+pub mod tags;
+pub mod text;

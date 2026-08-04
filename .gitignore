@@ -1,0 +1,11 @@
+/target
+.data/
+.bunbup/
+.fastembed_cache/
+dist/
+.idea/
+.DS_Store
+.env
+.env.*
+!.env.example
+*.log
