@@ -2,11 +2,13 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 
-use crate::cli::SearchMode;
+use crate::cli::{ProgressMode, SearchMode};
 use crate::config::ProjectContext;
 use crate::database::{Database, active_generation, now_ms};
 use crate::embedding::{EmbeddingProvider, FastEmbedProvider};
+use crate::progress::{CancellationToken, IndexState, ProgressSession};
 use crate::{indexer, search as search_engine};
 
 const SCHEMA_TEMPLATE: &str = r#"version: 1
@@ -80,17 +82,48 @@ pub async fn init(
     Ok(())
 }
 
-pub async fn index(context: &ProjectContext, paths: Vec<PathBuf>) -> Result<()> {
+pub async fn index(
+    context: &ProjectContext,
+    paths: Vec<PathBuf>,
+    progress_mode: ProgressMode,
+    progress_interval: u64,
+) -> Result<()> {
     let config = context.load_config()?;
-    let report = indexer::run(context, &config, &paths).await?;
+    let cancellation = CancellationToken::default();
+    install_shutdown_handler(&cancellation)?;
+    let session = ProgressSession::start(
+        &context.data_dir(&config),
+        progress_mode,
+        progress_interval,
+        config.index.extraction_workers,
+        config.index.queue_capacity,
+    )?;
+    let control = indexer::RunControl::new(cancellation, session.tracker());
+    let result = indexer::run_with_control(context, &config, &paths, control).await;
+    let report = match result {
+        Ok(report) => report,
+        Err(error) => {
+            let _ = session.finish("failed", Some(format!("{error:#}")));
+            return Err(error);
+        }
+    };
+    let final_state = if report.cancelled {
+        "cancelled"
+    } else if report.failed > 0 {
+        "failed"
+    } else {
+        "completed"
+    };
+    session.finish(final_state, None)?;
     println!("generation: {}", report.generation);
     println!(
-        "discovered={} indexed={} unchanged={} removed={} failed={} workers={} queue={}",
+        "discovered={} indexed={} unchanged={} removed={} failed={} cancelled={} workers={} queue={}",
         report.discovered,
         report.indexed,
         report.unchanged,
         report.removed,
         report.failed,
+        report.cancelled,
         report.extraction_workers,
         report.queue_capacity
     );
@@ -100,12 +133,39 @@ pub async fn index(context: &ProjectContext, paths: Vec<PathBuf>) -> Result<()> 
     if report.failed > 0 {
         bail!("indexing completed with {} failed file(s)", report.failed);
     }
+    if report.cancelled {
+        println!("indexing stopped after active files completed");
+    }
     Ok(())
 }
 
-pub async fn watch(context: &ProjectContext, interval_override: Option<u64>) -> Result<()> {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+pub async fn watch(
+    context: &ProjectContext,
+    interval_override: Option<u64>,
+    progress_mode: ProgressMode,
+    progress_interval: u64,
+) -> Result<()> {
+    let cancellation = CancellationToken::default();
+    install_shutdown_handler(&cancellation)?;
+    watch_with_shutdown(
+        context,
+        interval_override,
+        cancellation,
+        progress_mode,
+        progress_interval,
+        true,
+    )
+    .await
+}
+
+pub async fn watch_with_shutdown(
+    context: &ProjectContext,
+    interval_override: Option<u64>,
+    cancellation: CancellationToken,
+    progress_mode: ProgressMode,
+    progress_interval: u64,
+    announce: bool,
+) -> Result<()> {
     use std::time::{Duration, Instant};
 
     let configured = context.load_config()?;
@@ -114,21 +174,35 @@ pub async fn watch(context: &ProjectContext, interval_override: Option<u64>) -> 
         bail!("watch interval must be greater than zero");
     }
 
-    println!("watching: {}", context.root.display());
-    println!("interval: {interval_secs}s");
-    println!("stop: Ctrl-C");
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let signal = Arc::clone(&shutdown);
-    ctrlc::set_handler(move || signal.store(true, Ordering::SeqCst))
-        .context("cannot install Ctrl-C handler")?;
+    if announce {
+        println!("watching: {}", context.root.display());
+        println!("interval: {interval_secs}s");
+        println!("stop: Ctrl-C");
+    }
 
     loop {
         let config = context.load_config()?;
         let started_at = now_ms();
-        match indexer::run(context, &config, &[]).await {
+        let session = ProgressSession::start(
+            &context.data_dir(&config),
+            progress_mode,
+            progress_interval,
+            config.index.extraction_workers,
+            config.index.queue_capacity,
+        )?;
+        let control = indexer::RunControl::new(cancellation.clone(), session.tracker());
+        match indexer::run_with_control(context, &config, &[], control).await {
             Ok(report) => {
+                let final_state = if report.cancelled {
+                    "cancelled"
+                } else if report.failed > 0 {
+                    "failed"
+                } else {
+                    "completed"
+                };
+                session.finish(final_state, None)?;
                 println!(
-                    "scan={} generation={} discovered={} indexed={} unchanged={} removed={} failed={} workers={} queue={}",
+                    "scan={} generation={} discovered={} indexed={} unchanged={} removed={} failed={} cancelled={} workers={} queue={}",
                     started_at,
                     report.generation,
                     report.discovered,
@@ -136,6 +210,7 @@ pub async fn watch(context: &ProjectContext, interval_override: Option<u64>) -> 
                     report.unchanged,
                     report.removed,
                     report.failed,
+                    report.cancelled,
                     report.extraction_workers,
                     report.queue_capacity
                 );
@@ -143,19 +218,22 @@ pub async fn watch(context: &ProjectContext, interval_override: Option<u64>) -> 
                     eprintln!("failed: {failure}");
                 }
             }
-            Err(error) => eprintln!("scan={started_at} failed: {error:#}"),
+            Err(error) => {
+                let _ = session.finish("failed", Some(format!("{error:#}")));
+                eprintln!("scan={started_at} failed: {error:#}");
+            }
         }
 
-        if shutdown.load(Ordering::SeqCst) {
+        if cancellation.is_cancelled() {
             println!("watch stopped");
             return Ok(());
         }
         let deadline = Instant::now() + Duration::from_secs(interval_secs);
-        while !shutdown.load(Ordering::SeqCst) && Instant::now() < deadline {
+        while !cancellation.is_cancelled() && Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             std::thread::sleep(remaining.min(Duration::from_millis(250)));
         }
-        if shutdown.load(Ordering::SeqCst) {
+        if cancellation.is_cancelled() {
             println!("watch stopped");
             return Ok(());
         }
@@ -230,18 +308,93 @@ pub async fn grep(
 
 pub async fn status(context: &ProjectContext, json: bool) -> Result<()> {
     let config = context.load_config()?;
-    let database =
-        Database::open_active(&context.data_dir(&config), config.storage.lock_timeout_secs).await?;
-    let report = database.status().await?;
+    let data_dir = context.data_dir(&config);
+    let index = crate::progress::read_state(&data_dir)?;
+    if index
+        .as_ref()
+        .is_some_and(|state| state.is_running() && crate::daemon::process_is_running(state.pid))
+    {
+        let report = ProjectStatus::indexing(index);
+        print_project_status(&report, json)?;
+        return Ok(());
+    }
+    let database = Database::open_active(&data_dir, config.storage.lock_timeout_secs).await?;
+    let database_report = database.status().await?;
+    let report = ProjectStatus::ready(index, database_report);
+    print_project_status(&report, json)
+}
+
+#[derive(Serialize)]
+struct ProjectStatus {
+    index: Option<IndexState>,
+    generation: Option<String>,
+    files: Option<usize>,
+    chunks: Option<usize>,
+    identity_embeddings: Option<usize>,
+    content_embeddings: Option<usize>,
+}
+
+impl ProjectStatus {
+    fn indexing(index: Option<IndexState>) -> Self {
+        Self {
+            index,
+            generation: None,
+            files: None,
+            chunks: None,
+            identity_embeddings: None,
+            content_embeddings: None,
+        }
+    }
+
+    fn ready(index: Option<IndexState>, report: crate::model::StatusReport) -> Self {
+        Self {
+            index,
+            generation: Some(report.generation),
+            files: Some(report.files),
+            chunks: Some(report.chunks),
+            identity_embeddings: Some(report.identity_embeddings),
+            content_embeddings: Some(report.content_embeddings),
+        }
+    }
+}
+
+fn print_project_status(report: &ProjectStatus, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        println!("generation: {}", report.generation);
-        println!("files: {}", report.files);
-        println!("chunks: {}", report.chunks);
-        println!("identity embeddings: {}", report.identity_embeddings);
-        println!("content embeddings: {}", report.content_embeddings);
+        return Ok(());
     }
+    if let Some(index) = &report.index {
+        println!("index state: {}", index.state);
+        println!(
+            "index progress: {}/{} indexed={} unchanged={} failed={} stage={}",
+            index.completed, index.total, index.indexed, index.unchanged, index.failed, index.stage
+        );
+        if index.is_running() && report.generation.is_none() {
+            println!("database counts: unavailable while indexing");
+            return Ok(());
+        }
+    }
+    println!(
+        "generation: {}",
+        report.generation.as_deref().unwrap_or("-")
+    );
+    println!("files: {}", report.files.unwrap_or_default());
+    println!("chunks: {}", report.chunks.unwrap_or_default());
+    println!(
+        "identity embeddings: {}",
+        report.identity_embeddings.unwrap_or_default()
+    );
+    println!(
+        "content embeddings: {}",
+        report.content_embeddings.unwrap_or_default()
+    );
+    Ok(())
+}
+
+fn install_shutdown_handler(cancellation: &CancellationToken) -> Result<()> {
+    let flag = cancellation.flag();
+    ctrlc::set_handler(move || flag.store(true, std::sync::atomic::Ordering::SeqCst))
+        .context("cannot install shutdown signal handler")?;
     Ok(())
 }
 

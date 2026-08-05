@@ -80,6 +80,17 @@ bunbup --project /path/to/project index /path/to/one/subtree
 
 `index` 不要求用户选择全量或增量：第一次运行会导入全部资料，以后自动跳过未变化文件，只更新内容或处理配置发生变化的记录。显式路径索引只更新该路径，不会删除其它索引记录；未指定路径时会扫描全部配置根目录，并在完整扫描成功后删除已经不存在的记录。
 
+索引时默认会显示当前阶段、完成比例、已更新/未变化/失败数量、并发任务数、分块数、耗时和 ETA。终端中使用单行动态进度，输出被重定向时每 5 秒写一条心跳日志；进度同时原子保存到 `.data/index-state.json`，因此另一个终端执行 `bunbup status` 不需要等待 SurrealDB 锁即可看到当前扫描状态。
+
+```bash
+# 强制动态进度、关闭输出，或输出 JSON Lines
+bunbup index --progress always
+bunbup index --progress never
+bunbup index --progress json --progress-interval 10
+```
+
+`--progress` 支持 `auto`、`always`、`never` 和 `json`，`--progress-interval` 控制非交互心跳间隔。无论是否打印，状态文件都会更新。
+
 ## 自动更新
 
 `watch` 在前台持续运行：启动后立即扫描一次，之后按间隔重新加载配置并扫描。普通文件先比较 `size + mtime + pipeline signature`；完全相同则只刷新 `last_seen_at_ms`，任一项变化才重新抽取正文、元信息、标签和向量。抽取后的正文 hash 用作缓存标识，不会为检测变化额外读取一遍大文件。只有无遍历和处理错误的完整扫描才会清理未发现记录，避免目录权限错误或临时磁盘断开造成误删。
@@ -96,11 +107,26 @@ bunbup --project "$HOME/bunbup-test" watch
 # 临时覆盖扫描间隔
 bunbup --project "$HOME/bunbup-test" watch --interval 300
 
-# 简单后台运行；也可以按部署环境交给 systemd 或容器管理
-nohup bunbup --project "$HOME/bunbup-test" watch > "$HOME/bunbup-test/watch.log" 2>&1 &
+# 项目级后台运行；-d 是 daemon start 的快捷方式
+bunbup --project "$HOME/bunbup-test" watch -d
+bunbup --project "$HOME/bunbup-test" daemon status
+bunbup --project "$HOME/bunbup-test" daemon restart
+bunbup --project "$HOME/bunbup-test" daemon stop
 ```
 
-BunBup 自身不会注册或管理系统服务。`watch` 只使用已完成 `init` 的项目配置持续增量扫描；是否后台运行、采用哪种进程管理方式由部署环境决定。
+BunBup 的 daemon 是项目级后台进程，不注册 systemd、launchd 或 Windows 服务，也不增加另一套索引配置。它始终读取项目已有的 `.bunbup/config.toml`，包括 `[watch].interval_secs`；因此 `watch -d` 不接受临时 `--interval`，需要永久调整时修改项目配置。
+
+每个项目只有一个 daemon：进程在整个生命周期持有 `.data/runtime/daemon.lock` 的操作系统文件锁，重复启动会直接报出已有 PID。启动命令会等待子进程取得锁并写入 ready 状态后才返回成功。`daemon stop` 发送 SIGTERM，停止派发新文件并等待已经开始的提取、Embedding 和数据库写入完成；默认最多等待 60 秒，只有显式传入 `--force` 才会在超时后发送 SIGKILL。日志追加到 `.data/logs/daemon.log`。
+
+```bash
+# 最多等 120 秒完成当前文件
+bunbup --project "$HOME/bunbup-test" daemon stop --timeout 120
+
+# 超时后才允许强制终止
+bunbup --project "$HOME/bunbup-test" daemon stop --timeout 120 --force
+```
+
+daemon 当前支持发布矩阵中的 macOS 和 Linux。崩溃后的锁由操作系统自动释放，残留锁文件不会阻止再次启动；自动拉起仍应交给外部进程管理器，`daemon restart` 是显式的优雅重启。
 
 因此核心链路可归纳为：首次 `index` 完成导入，`search/grep` 完成查询，后续 `index/watch` 完成自动更新；`lint` 是 Raw、Derived、Intent 三层之外的完整性检查入口。
 
@@ -165,12 +191,16 @@ Xberg 负责文本、PDF、Office、Excel、HTML、XML 和图片 OCR。音频与
   ACTIVE
   cache/extracted/
   generations/<generation>/db/
+  index-state.json
+  logs/daemon.log
   models/fastembed/
+  runtime/daemon.json
+  runtime/daemon.lock
 ```
 
 文件内容或抽取、分块、embedding、标签配置发生变化时，增量索引会根据 pipeline signature 自动重建对应记录。
 
-嵌入式 SurrealKV 同一项目同一时刻由一个进程持有数据库锁。`[storage].lock_timeout_secs` 默认是 `30`：CLI 查询若恰好遇到 `watch` 扫描，会等待锁释放而不是立即失败。长时间扫描期间需要稳定并发查询时，应使用后续预留的同进程 HTTP/MCP 服务接口。
+嵌入式 SurrealKV 同一项目同一时刻由一个进程持有数据库锁。`[storage].lock_timeout_secs` 默认是 `30`：CLI 查询若恰好遇到 `watch` 扫描，会等待锁释放而不是立即失败；`status` 与 `daemon status` 直接读取旁路状态文件，不会为查看进度抢数据库锁。长时间扫描期间需要稳定并发查询时，应使用后续预留的同进程 HTTP/MCP 服务接口。
 
 ## 发布构建
 

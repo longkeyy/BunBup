@@ -16,6 +16,7 @@ use crate::embedding::{EmbeddingProvider, FastEmbedProvider};
 use crate::extractor::{ExtractedFile, extract_file};
 use crate::llm::{TagInput, extract_tags, merge_tags, should_enrich};
 use crate::model::{ChunkRecord, EmbeddingRecord, FileRecord, FileSummary};
+use crate::progress::{CancellationToken, ProgressTracker};
 use crate::tags::{TagCandidate, candidates, rank_lexical, rank_with_embeddings};
 use crate::text::{TextChunk, chunks, sha256_text, tokenize_for_fts};
 
@@ -29,13 +30,38 @@ pub struct IndexReport {
     pub unchanged: usize,
     pub removed: usize,
     pub failed: usize,
+    pub cancelled: bool,
     pub failures: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct RunControl {
+    pub cancellation: CancellationToken,
+    pub progress: Option<ProgressTracker>,
+}
+
+impl RunControl {
+    pub fn new(cancellation: CancellationToken, progress: ProgressTracker) -> Self {
+        Self {
+            cancellation,
+            progress: Some(progress),
+        }
+    }
 }
 
 pub async fn run(
     context: &ProjectContext,
     config: &Config,
     source_overrides: &[PathBuf],
+) -> Result<IndexReport> {
+    run_with_control(context, config, source_overrides, RunControl::default()).await
+}
+
+pub async fn run_with_control(
+    context: &ProjectContext,
+    config: &Config,
+    source_overrides: &[PathBuf],
+    control: RunControl,
 ) -> Result<IndexReport> {
     let roots = context.source_roots(config, source_overrides);
     if roots.is_empty() {
@@ -45,23 +71,38 @@ pub async fn run(
     fs::create_dir_all(data_dir.join("cache/extracted"))?;
     fs::create_dir_all(data_dir.join("models/fastembed"))?;
 
+    if let Some(progress) = &control.progress {
+        progress.set_stage("discover");
+    }
+    let discovery = discover(&roots, config, &data_dir, &control)?;
+    if let Some(progress) = &control.progress {
+        progress.set_total(discovery.paths.len());
+    }
+    let mut report = IndexReport {
+        extraction_workers: config.index.extraction_workers,
+        queue_capacity: config.index.queue_capacity,
+        discovered: discovery.paths.len(),
+        cancelled: control.cancellation.is_cancelled(),
+        ..Default::default()
+    };
+    if report.cancelled {
+        return Ok(report);
+    }
+
     let database =
         Database::open_or_create_active(&data_dir, config.storage.lock_timeout_secs).await?;
+    report.generation.clone_from(&database.generation);
+    if let Some(progress) = &control.progress {
+        progress.set_generation(&database.generation);
+        progress.set_stage("inspect");
+    }
     let existing = database
         .list_files()
         .await?
         .into_iter()
         .map(|file| (file.path.clone(), file))
         .collect::<HashMap<_, _>>();
-    let discovery = discover(&roots, config, &data_dir)?;
     let pipeline_signature = pipeline_signature(config)?;
-    let mut report = IndexReport {
-        generation: database.generation.clone(),
-        extraction_workers: config.index.extraction_workers,
-        queue_capacity: config.index.queue_capacity,
-        discovered: discovery.paths.len(),
-        ..Default::default()
-    };
     let mut seen = HashSet::new();
     let mut embedder = None;
     let pipeline = FilePipeline {
@@ -81,6 +122,10 @@ pub async fn run(
     let mut tasks = JoinSet::new();
 
     for (root, path) in discovery.paths {
+        if control.cancellation.is_cancelled() {
+            report.cancelled = true;
+            break;
+        }
         let absolute = path.canonicalize().unwrap_or(path.clone());
         let path_string = absolute.to_string_lossy().into_owned();
         seen.insert(path_string.clone());
@@ -101,14 +146,27 @@ pub async fn run(
                     .mark_file_seen(&file_id, size, modified_ns, &pipeline_signature, seen_at_ms)
                     .await
                 {
-                    Ok(()) => report.unchanged += 1,
-                    Err(error) => record_failure(&mut report, &absolute, error),
+                    Ok(()) => {
+                        report.unchanged += 1;
+                        if let Some(progress) = &control.progress {
+                            progress.unchanged();
+                        }
+                    }
+                    Err(error) => {
+                        record_failure(&mut report, &absolute, error);
+                        if let Some(progress) = &control.progress {
+                            progress.failed(false);
+                        }
+                    }
                 }
                 continue;
             }
             Ok(FileInspection::Changed(job)) => job,
             Err(error) => {
                 record_failure(&mut report, &absolute, error);
+                if let Some(progress) = &control.progress {
+                    progress.failed(false);
+                }
                 continue;
             }
         };
@@ -117,16 +175,33 @@ pub async fn run(
             let Some(joined) = tasks.join_next().await else {
                 break;
             };
-            finish_prepared(joined, &pipeline, &mut embedder, &mut report).await;
+            finish_prepared(
+                joined,
+                &pipeline,
+                &mut embedder,
+                &mut report,
+                control.progress.as_ref(),
+            )
+            .await;
         }
 
         let task_config = Arc::clone(&worker_config);
         let task_data_dir = Arc::clone(&worker_data_dir);
         let task_semaphore = Arc::clone(&semaphore);
+        let task_cancellation = control.cancellation.clone();
+        let task_progress = control.progress.clone();
         let display_path = job.path.clone();
         tasks.spawn(async move {
             let result = match task_semaphore.acquire_owned().await {
-                Ok(_permit) => prepare_file(job, &task_config, &task_data_dir).await,
+                Ok(_permit) if task_cancellation.is_cancelled() => Ok(None),
+                Ok(_permit) => {
+                    if let Some(progress) = &task_progress {
+                        progress.extraction_started(&display_path);
+                    }
+                    prepare_file(job, &task_config, &task_data_dir)
+                        .await
+                        .map(Some)
+                }
                 Err(error) => Err(anyhow::Error::new(error).context("index worker pool closed")),
             };
             PreparedTaskResult {
@@ -137,18 +212,36 @@ pub async fn run(
     }
 
     while let Some(joined) = tasks.join_next().await {
-        finish_prepared(joined, &pipeline, &mut embedder, &mut report).await;
+        finish_prepared(
+            joined,
+            &pipeline,
+            &mut embedder,
+            &mut report,
+            control.progress.as_ref(),
+        )
+        .await;
     }
+
+    report.cancelled |= control.cancellation.is_cancelled();
 
     for error in discovery.errors {
         report.failed += 1;
         report.failures.push(format!("discovery: {error}"));
+        if let Some(progress) = &control.progress {
+            progress.discovery_failed();
+        }
     }
 
-    if source_overrides.is_empty() && report.failed == 0 {
+    if source_overrides.is_empty() && report.failed == 0 && !report.cancelled {
+        if let Some(progress) = &control.progress {
+            progress.set_stage("finalize");
+        }
         for file in existing.values().filter(|file| !seen.contains(&file.path)) {
             database.remove_file(&file.file_id).await?;
             report.removed += 1;
+            if let Some(progress) = &control.progress {
+                progress.removed();
+            }
         }
     }
 
@@ -185,7 +278,7 @@ struct PreparedFile {
 
 struct PreparedTaskResult {
     path: PathBuf,
-    result: Result<PreparedFile>,
+    result: Result<Option<PreparedFile>>,
 }
 
 struct FilePipeline<'a> {
@@ -356,17 +449,24 @@ async fn finish_prepared(
     pipeline: &FilePipeline<'_>,
     embedder: &mut Option<FastEmbedProvider>,
     report: &mut IndexReport,
+    progress: Option<&ProgressTracker>,
 ) {
     let prepared = match joined {
         Ok(PreparedTaskResult {
             path,
-            result: Ok(prepared),
+            result: Ok(Some(prepared)),
         }) => (path, prepared),
+        Ok(PreparedTaskResult {
+            result: Ok(None), ..
+        }) => return,
         Ok(PreparedTaskResult {
             path,
             result: Err(error),
         }) => {
             record_failure(report, &path, error);
+            if let Some(progress) = progress {
+                progress.failed(true);
+            }
             return;
         }
         Err(error) => {
@@ -374,13 +474,26 @@ async fn finish_prepared(
             report
                 .failures
                 .push(format!("index worker terminated: {error}"));
+            if let Some(progress) = progress {
+                progress.failed(true);
+            }
             return;
         }
     };
     let (path, prepared) = prepared;
-    match index_prepared_file(pipeline, prepared, embedder).await {
-        Ok(()) => report.indexed += 1,
-        Err(error) => record_failure(report, &path, error),
+    match index_prepared_file(pipeline, prepared, embedder, progress).await {
+        Ok(()) => {
+            report.indexed += 1;
+            if let Some(progress) = progress {
+                progress.indexed();
+            }
+        }
+        Err(error) => {
+            record_failure(report, &path, error);
+            if let Some(progress) = progress {
+                progress.failed(true);
+            }
+        }
     }
 }
 
@@ -388,6 +501,7 @@ async fn index_prepared_file(
     pipeline: &FilePipeline<'_>,
     mut prepared: PreparedFile,
     embedder: &mut Option<FastEmbedProvider>,
+    progress: Option<&ProgressTracker>,
 ) -> Result<()> {
     let config = pipeline.config;
     fs::write(&prepared.record.cache_path, &prepared.content)?;
@@ -395,6 +509,11 @@ async fn index_prepared_file(
     let mut chunk_embeddings = Vec::new();
     let mut tags;
     let embedding_status;
+    if pipeline.embedding_enabled
+        && let Some(progress) = progress
+    {
+        progress.embedding(&prepared.path, prepared.text_chunks.len());
+    }
     if pipeline.embedding_enabled && embedder.is_none() {
         *embedder = Some(FastEmbedProvider::load(
             &config.embedding,
@@ -509,6 +628,9 @@ async fn index_prepared_file(
     prepared.record.indexed_at_ms = now_ms();
     prepared.record.embedding_status = embedding_status;
     prepared.record.enrichment_status = enrichment_status;
+    if let Some(progress) = progress {
+        progress.database(&prepared.path);
+    }
     pipeline.database.upsert_file(&prepared.record).await?;
     pipeline
         .database
@@ -563,12 +685,20 @@ struct Discovery {
     errors: Vec<String>,
 }
 
-fn discover(roots: &[PathBuf], config: &Config, data_dir: &Path) -> Result<Discovery> {
+fn discover(
+    roots: &[PathBuf],
+    config: &Config,
+    data_dir: &Path,
+    control: &RunControl,
+) -> Result<Discovery> {
     let mut output = Vec::new();
     let mut errors = Vec::new();
     let mut seen = HashSet::new();
     let max_size = config.sources.max_file_size_mb * 1024 * 1024;
     for root in roots {
+        if control.cancellation.is_cancelled() {
+            break;
+        }
         let root = root.canonicalize().unwrap_or_else(|_| root.clone());
         let mut builder = WalkBuilder::new(&root);
         builder
@@ -577,6 +707,9 @@ fn discover(roots: &[PathBuf], config: &Config, data_dir: &Path) -> Result<Disco
             .git_ignore(true)
             .git_exclude(true);
         for entry in builder.build() {
+            if control.cancellation.is_cancelled() {
+                break;
+            }
             let entry = match entry {
                 Ok(value) => value,
                 Err(error) => {
@@ -604,6 +737,9 @@ fn discover(roots: &[PathBuf], config: &Config, data_dir: &Path) -> Result<Disco
             let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
             if seen.insert(canonical.clone()) {
                 output.push((root.clone(), canonical));
+                if let Some(progress) = &control.progress {
+                    progress.discovered();
+                }
             }
         }
     }

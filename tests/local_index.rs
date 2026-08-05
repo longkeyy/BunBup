@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use anyhow::{Result, bail};
@@ -37,6 +39,12 @@ fn full_and_scoped_incremental_search() -> Result<()> {
     let output = run(project.path(), &["index"])?;
     assert!(stdout(&output).contains("indexed=2"));
     assert!(stdout(&output).contains("workers=2 queue=1"));
+    let progress: serde_json::Value = serde_json::from_str(&fs::read_to_string(
+        project.path().join("state/index-state.json"),
+    )?)?;
+    assert_eq!(progress["state"], "completed");
+    assert_eq!(progress["total"], 2);
+    assert_eq!(progress["completed"], 2);
 
     let output = run(project.path(), &["search", "surreal", "--mode", "hybrid"])?;
     assert!(stdout(&output).contains("surreal-vector-search.md"));
@@ -64,6 +72,50 @@ fn full_and_scoped_incremental_search() -> Result<()> {
 
     let output = run(project.path(), &["status", "--json"])?;
     assert!(stdout(&output).contains("\"files\": 1"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn project_daemon_has_exclusive_and_graceful_lifecycle() -> Result<()> {
+    let project = tempfile::tempdir()?;
+    fs::create_dir_all(project.path().join("raw"))?;
+    fs::write(
+        project.path().join("raw/daemon-check.txt"),
+        "daemon lifecycle check",
+    )?;
+    run(project.path(), &["init", "--no-vector"])?;
+
+    let output = run(project.path(), &["watch", "-d"])?;
+    assert!(stdout(&output).contains("daemon started"));
+    let mut guard = DaemonGuard::new(project.path());
+
+    let output = run(project.path(), &["daemon", "status", "--json"])?;
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(status["running"], true);
+    let first_pid = status["daemon"]["pid"].as_u64().unwrap_or_default();
+    assert!(first_pid > 0);
+
+    let output = run(project.path(), &["daemon", "restart", "--timeout", "15"])?;
+    assert!(stdout(&output).contains("daemon stopped"));
+    assert!(stdout(&output).contains("daemon started"));
+    let output = run(project.path(), &["daemon", "status", "--json"])?;
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(status["running"], true);
+    assert_ne!(status["daemon"]["pid"].as_u64(), Some(first_pid));
+
+    let duplicate = raw_run(project.path(), &["daemon", "start"])?;
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("already running"));
+
+    let output = run(project.path(), &["daemon", "stop", "--timeout", "15"])?;
+    assert!(stdout(&output).contains("daemon stopped"));
+    guard.disarm();
+
+    let output = run(project.path(), &["daemon", "status", "--json"])?;
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(status["running"], false);
+    assert_eq!(status["daemon"]["state"], "stopped");
     Ok(())
 }
 
@@ -130,4 +182,37 @@ fn raw_run(project: &Path, args: &[&str]) -> Result<Output> {
 
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[cfg(unix)]
+struct DaemonGuard {
+    project: PathBuf,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl DaemonGuard {
+    fn new(project: &Path) -> Self {
+        Self {
+            project: project.to_path_buf(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = Command::new(env!("CARGO_BIN_EXE_bunbup"))
+                .arg("--project")
+                .arg(&self.project)
+                .args(["daemon", "stop", "--timeout", "1", "--force"])
+                .output();
+        }
+    }
 }

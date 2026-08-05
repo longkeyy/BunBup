@@ -48,12 +48,34 @@ pub enum Command {
         force: bool,
     },
     /// Import new files and automatically update changed or removed files.
-    Index { paths: Vec<PathBuf> },
+    Index {
+        paths: Vec<PathBuf>,
+        /// Progress output format.
+        #[arg(long, value_enum, default_value_t = ProgressMode::Auto)]
+        progress: ProgressMode,
+        /// Seconds between progress heartbeats outside an interactive terminal.
+        #[arg(long, default_value_t = 5, value_name = "SECONDS")]
+        progress_interval: u64,
+    },
     /// Continuously scan configured sources and incrementally update the index.
     Watch {
         /// Seconds between completed scans. Defaults to watch.interval_secs.
         #[arg(long, value_name = "SECONDS")]
         interval: Option<u64>,
+        /// Start the project-level background daemon.
+        #[arg(short = 'd', long, conflicts_with = "interval")]
+        daemon: bool,
+        /// Progress output format for foreground watch.
+        #[arg(long, value_enum, default_value_t = ProgressMode::Auto)]
+        progress: ProgressMode,
+        /// Seconds between progress heartbeats outside an interactive terminal.
+        #[arg(long, default_value_t = 5, value_name = "SECONDS")]
+        progress_interval: u64,
+    },
+    /// Manage the project-level background index watcher.
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommand,
     },
     /// Search metadata, full text, grep cache and semantic vectors.
     Search {
@@ -102,6 +124,53 @@ pub enum SearchMode {
     Fulltext,
     Grep,
     Semantic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ProgressMode {
+    /// Dynamic output in a terminal, heartbeat logs when redirected.
+    Auto,
+    /// Always render a dynamic progress line.
+    Always,
+    /// Persist progress without printing it.
+    Never,
+    /// Emit newline-delimited JSON progress events to stderr.
+    Json,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonCommand {
+    /// Start a detached watcher for this project.
+    Start,
+    /// Show daemon and current indexing state without opening SurrealDB.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Gracefully stop the project daemon.
+    Stop {
+        /// Seconds to wait before reporting a timeout.
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+        /// Send SIGKILL after the graceful timeout.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Gracefully stop and start the project daemon.
+    Restart {
+        /// Seconds to wait for the old daemon to stop.
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+        /// Send SIGKILL after the graceful timeout.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Internal detached daemon entrypoint.
+    #[command(hide = true)]
+    Run {
+        #[arg(long, hide = true)]
+        instance_id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

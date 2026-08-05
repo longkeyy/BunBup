@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use bunbup::cli::{Cli, Command, ModelCommand};
-use bunbup::{commands, config::ProjectContext, install};
+use bunbup::cli::{Cli, Command, DaemonCommand, ModelCommand};
+use bunbup::{commands, config::ProjectContext, daemon, install};
 use clap::Parser;
 
 #[tokio::main]
@@ -26,8 +26,30 @@ async fn main() -> Result<()> {
             no_vector,
             force,
         } => commands::init(&context, sources, no_fulltext, no_vector, force).await,
-        Command::Index { paths } => commands::index(&context, paths).await,
-        Command::Watch { interval } => commands::watch(&context, interval).await,
+        Command::Index {
+            paths,
+            progress,
+            progress_interval,
+        } => commands::index(&context, paths, progress, progress_interval).await,
+        Command::Watch {
+            interval,
+            daemon: background,
+            progress,
+            progress_interval,
+        } => {
+            if background {
+                daemon::start(&context)
+            } else {
+                commands::watch(&context, interval, progress, progress_interval).await
+            }
+        }
+        Command::Daemon { command } => match command {
+            DaemonCommand::Start => daemon::start(&context),
+            DaemonCommand::Status { json } => daemon::status(&context, json),
+            DaemonCommand::Stop { timeout, force } => daemon::stop(&context, timeout, force),
+            DaemonCommand::Restart { timeout, force } => daemon::restart(&context, timeout, force),
+            DaemonCommand::Run { instance_id } => daemon::run(&context, instance_id).await,
+        },
         Command::Search {
             query,
             mode,
