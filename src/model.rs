@@ -1,6 +1,20 @@
 use serde::{Deserialize, Serialize};
 use surrealdb::types::SurrealValue;
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, SurrealValue, PartialEq, Eq)]
+#[serde(default)]
+pub struct CapabilityState {
+    pub metadata: String,
+    pub name_fts: String,
+    pub directory_fts: String,
+    pub metadata_fts: String,
+    pub body: String,
+    pub body_fts: String,
+    pub identity_vector: String,
+    pub body_vector: String,
+    pub enrichment: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
 pub struct FileRecord {
     pub file_id: String,
@@ -30,6 +44,7 @@ pub struct FileRecord {
     pub extraction_status: String,
     pub embedding_status: String,
     pub enrichment_status: String,
+    pub capabilities: CapabilityState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
@@ -56,17 +71,27 @@ pub struct EmbeddingRecord {
     pub vector: Vec<f32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, SurrealValue)]
 pub struct FileSummary {
     pub file_id: String,
     pub path: String,
     pub name: String,
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+    #[serde(default)]
+    pub metadata_text: String,
+    #[serde(default)]
+    pub extraction_status: String,
     pub cache_path: String,
     pub content_hash: String,
     pub pipeline_signature: String,
     pub size: u64,
     pub modified_ns: u64,
+    #[serde(default)]
+    pub capabilities: CapabilityState,
     #[serde(default)]
     pub last_seen_at_ms: Option<u64>,
 }

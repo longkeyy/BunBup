@@ -1,8 +1,12 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use bunbup::cli::{Cli, Command, DaemonCommand, ModelCommand};
-use bunbup::{commands, config::ProjectContext, daemon, install};
+use bunbup::cli::{BodyEngineArg, Cli, Command, ConfigCommand, DaemonCommand, ModelCommand};
+use bunbup::{
+    commands,
+    config::{BodyEngine, ProjectContext},
+    daemon, install,
+};
 use clap::Parser;
 
 #[tokio::main]
@@ -22,10 +26,46 @@ async fn main() -> Result<()> {
         Command::Install { .. } | Command::Uninstall { .. } => unreachable!(),
         Command::Init {
             sources,
+            body,
+            body_engine,
+            no_body_fallback,
+            ocr,
             no_fulltext,
-            no_vector,
+            vector,
             force,
-        } => commands::init(&context, sources, no_fulltext, no_vector, force).await,
+        } => {
+            let body_engine = match body_engine {
+                BodyEngineArg::Xberg => BodyEngine::Xberg,
+                BodyEngineArg::Anydoc => BodyEngine::Anydoc,
+            };
+            commands::init(
+                &context,
+                commands::InitOptions {
+                    sources,
+                    body,
+                    body_engine,
+                    body_fallback: !no_body_fallback,
+                    ocr,
+                    no_fulltext,
+                    vector,
+                    force,
+                },
+            )
+            .await
+        }
+        Command::Config { command } => match command {
+            ConfigCommand::Show { json } => commands::config_show(&context, json),
+            ConfigCommand::List { json } => commands::config_list(&context, json),
+            ConfigCommand::Enable { capabilities } => {
+                commands::config_capabilities(&context, &capabilities, true)
+            }
+            ConfigCommand::Disable { capabilities } => {
+                commands::config_capabilities(&context, &capabilities, false)
+            }
+            ConfigCommand::Set { key, value } => {
+                commands::config_set(&context, &key, value.as_deref())
+            }
+        },
         Command::Index {
             paths,
             progress,
@@ -53,10 +93,21 @@ async fn main() -> Result<()> {
         Command::Search {
             query,
             mode,
+            body,
+            no_body,
             limit,
             explain,
             json,
-        } => commands::search(&context, query, mode, limit, explain, json).await,
+        } => {
+            let body_override = if body {
+                Some(true)
+            } else if no_body {
+                Some(false)
+            } else {
+                None
+            };
+            commands::search(&context, query, mode, body_override, limit, explain, json).await
+        }
         Command::Grep {
             pattern,
             fixed,

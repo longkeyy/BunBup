@@ -38,14 +38,34 @@ pub enum Command {
     Init {
         #[arg(long = "source")]
         sources: Vec<PathBuf>,
-        /// Do not build a full-text index for extracted file content.
+        /// Extract and index file bodies with the configured primary engine.
+        #[arg(long)]
+        body: bool,
+        /// Primary body extraction engine.
+        #[arg(long, value_enum, default_value_t = BodyEngineArg::Xberg, requires = "body")]
+        body_engine: BodyEngineArg,
+        /// Do not fall back to the other body extraction engine.
+        #[arg(long, requires = "body")]
+        no_body_fallback: bool,
+        /// Enable OCR for body extraction (languages default to chi_sim and eng).
+        #[arg(long, requires = "body")]
+        ocr: bool,
+        /// Disable default name, directory, metadata and optional body full-text indexes.
         #[arg(long)]
         no_fulltext: bool,
-        /// Do not build identity or content vector indexes.
+        /// Build and search identity vectors.
         #[arg(long)]
-        no_vector: bool,
+        vector: bool,
         #[arg(long)]
         force: bool,
+    },
+    /// View or change persistent indexing and retrieval configuration.
+    #[command(
+        after_help = "Start with `bunbup config list` to see every supported key, current value and alias.\n\nExamples:\n  bunbup config list\n  bunbup config set index.extraction_workers 8\n  bunbup config set index.extraction_workers=8\n  bunbup config enable index.fulltext.name"
+    )]
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
     },
     /// Import new files and automatically update changed or removed files.
     Index {
@@ -82,6 +102,12 @@ pub enum Command {
         query: String,
         #[arg(long, value_enum, default_value_t = SearchMode::Hybrid)]
         mode: SearchMode,
+        /// Include grep, full-text and content-semantic lanes in this query.
+        #[arg(long, conflicts_with = "no_body")]
+        body: bool,
+        /// Exclude body lanes even when search.body_enabled is true.
+        #[arg(long, conflicts_with = "body")]
+        no_body: bool,
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
         #[arg(long)]
@@ -114,6 +140,47 @@ pub enum Command {
     Model {
         #[command(subcommand)]
         command: ModelCommand,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BodyEngineArg {
+    Xberg,
+    Anydoc,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Show effective project configuration.
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List supported settings and capability keys with their current values.
+    List {
+        /// Emit a machine-readable configuration catalog.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable capabilities such as index.fulltext.name, index.vector.identity or search.body.
+    Enable {
+        #[arg(required = true)]
+        capabilities: Vec<String>,
+    },
+    /// Disable capabilities such as index.body, search.fulltext.metadata or OCR.
+    Disable {
+        #[arg(required = true)]
+        capabilities: Vec<String>,
+    },
+    /// Set a scalar setting using KEY VALUE or KEY=VALUE.
+    #[command(
+        after_help = "Run `bunbup config list` to see supported keys, values and aliases.\n\nExamples:\n  bunbup config set index.extraction_workers 8\n  bunbup config set extraction_workers=8"
+    )]
+    Set {
+        #[arg(value_name = "KEY[=VALUE]")]
+        key: String,
+        #[arg(value_name = "VALUE")]
+        value: Option<String>,
     },
 }
 

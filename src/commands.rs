@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::cli::{ProgressMode, SearchMode};
-use crate::config::ProjectContext;
+use crate::config::{BodyEngine, Config, ProjectContext};
 use crate::database::{Database, active_generation, now_ms};
 use crate::embedding::{EmbeddingProvider, FastEmbedProvider};
 use crate::progress::{CancellationToken, IndexState, ProgressSession};
@@ -40,17 +40,189 @@ const PURPOSE_TEMPLATE: &str = r#"# BunBup Purpose
 
 This project is a local, read-only search index over source files.
 
-Retrieval priority is filename, directory, metadata, literal content, full text, then semantic similarity. Derived data may be rebuilt at any time; source files must never be modified. Audio and video extraction are intentionally disabled in version 1.
+Default indexing and retrieval use filename, directory and lightweight metadata full-text lanes. Vectors, body extraction and OCR are disabled by default and can be enabled independently; body retrieval remains independently gated at query time. Derived data may be rebuilt at any time; source files must never be modified. Audio and video extraction are intentionally disabled in version 1.
 "#;
 
-pub async fn init(
-    context: &ProjectContext,
-    sources: Vec<PathBuf>,
-    no_fulltext: bool,
-    no_vector: bool,
-    force: bool,
-) -> Result<()> {
-    let mut config = if force || !context.config_path().exists() {
+pub struct InitOptions {
+    pub sources: Vec<PathBuf>,
+    pub body: bool,
+    pub body_engine: BodyEngine,
+    pub body_fallback: bool,
+    pub ocr: bool,
+    pub no_fulltext: bool,
+    pub vector: bool,
+    pub force: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ConfigKeySpec {
+    key: &'static str,
+    aliases: &'static [&'static str],
+    values: &'static str,
+    description: &'static str,
+}
+
+const SETTING_SPECS: &[ConfigKeySpec] = &[
+    ConfigKeySpec {
+        key: "index.body.engine",
+        aliases: &["body.engine"],
+        values: "xberg | anydoc",
+        description: "Primary body extraction engine; applied on the next body index run.",
+    },
+    ConfigKeySpec {
+        key: "index.body.fallback",
+        aliases: &["body.fallback"],
+        values: "true | false",
+        description: "Fall back to the other body engine when primary extraction fails.",
+    },
+    ConfigKeySpec {
+        key: "extraction.ocr_languages",
+        aliases: &["ocr.languages", "ocr_languages"],
+        values: "comma-separated languages",
+        description: "OCR languages, for example chi_sim,eng; OCR is enabled separately.",
+    },
+    ConfigKeySpec {
+        key: "index.extraction_workers",
+        aliases: &["index.workers", "extraction_workers"],
+        values: "integer > 0",
+        description: "Parallel file preparation workers used by index and watch.",
+    },
+    ConfigKeySpec {
+        key: "index.queue_capacity",
+        aliases: &["index.queue", "queue_capacity"],
+        values: "integer >= 0",
+        description: "Prepared-file queue capacity before embedding and database writes.",
+    },
+];
+
+const CAPABILITY_SPECS: &[ConfigKeySpec] = &[
+    ConfigKeySpec {
+        key: "index.fulltext",
+        aliases: &[],
+        values: "on | off",
+        description: "Name, directory and metadata full-text indexes as a group.",
+    },
+    ConfigKeySpec {
+        key: "index.fulltext.name",
+        aliases: &[],
+        values: "on | off",
+        description: "Filename full-text index.",
+    },
+    ConfigKeySpec {
+        key: "index.fulltext.directory",
+        aliases: &[],
+        values: "on | off",
+        description: "Directory full-text index.",
+    },
+    ConfigKeySpec {
+        key: "index.fulltext.metadata",
+        aliases: &[],
+        values: "on | off",
+        description: "File metadata full-text index.",
+    },
+    ConfigKeySpec {
+        key: "index.fulltext.body",
+        aliases: &[],
+        values: "on | off",
+        description: "Extracted body full-text index; enabling it also enables body extraction.",
+    },
+    ConfigKeySpec {
+        key: "index.vector.identity",
+        aliases: &["index.vector"],
+        values: "on | off",
+        description: "Filename, directory and metadata semantic vector index.",
+    },
+    ConfigKeySpec {
+        key: "index.vector.body",
+        aliases: &[],
+        values: "on | off",
+        description: "Extracted body semantic vector index; enabling it also enables body extraction.",
+    },
+    ConfigKeySpec {
+        key: "index.body",
+        aliases: &[],
+        values: "on | off",
+        description: "Body extraction and cache; disabling it also disables every body lane.",
+    },
+    ConfigKeySpec {
+        key: "search.fulltext",
+        aliases: &[],
+        values: "on | off",
+        description: "Name, directory and metadata full-text search lanes as a group.",
+    },
+    ConfigKeySpec {
+        key: "search.fulltext.name",
+        aliases: &[],
+        values: "on | off",
+        description: "Filename full-text search lane.",
+    },
+    ConfigKeySpec {
+        key: "search.fulltext.directory",
+        aliases: &[],
+        values: "on | off",
+        description: "Directory full-text search lane.",
+    },
+    ConfigKeySpec {
+        key: "search.fulltext.metadata",
+        aliases: &[],
+        values: "on | off",
+        description: "File metadata full-text search lane.",
+    },
+    ConfigKeySpec {
+        key: "search.fulltext.body",
+        aliases: &[],
+        values: "on | off",
+        description: "Extracted body full-text search lane.",
+    },
+    ConfigKeySpec {
+        key: "search.vector.identity",
+        aliases: &["search.vector"],
+        values: "on | off",
+        description: "Filename, directory and metadata semantic search lane.",
+    },
+    ConfigKeySpec {
+        key: "search.vector.body",
+        aliases: &[],
+        values: "on | off",
+        description: "Extracted body semantic search lane.",
+    },
+    ConfigKeySpec {
+        key: "search.body",
+        aliases: &[],
+        values: "on | off",
+        description: "Default body retrieval gate for search commands.",
+    },
+    ConfigKeySpec {
+        key: "search.grep.body",
+        aliases: &[],
+        values: "on | off",
+        description: "Extracted body grep lane.",
+    },
+    ConfigKeySpec {
+        key: "ocr",
+        aliases: &["extraction.ocr"],
+        values: "on | off",
+        description: "OCR during body extraction; disabled by default.",
+    },
+];
+
+#[derive(Serialize)]
+struct ConfigCatalog {
+    settings: Vec<ConfigCatalogEntry>,
+    capabilities: Vec<ConfigCatalogEntry>,
+}
+
+#[derive(Serialize)]
+struct ConfigCatalogEntry {
+    key: &'static str,
+    aliases: &'static [&'static str],
+    current: serde_json::Value,
+    values: &'static str,
+    description: &'static str,
+}
+
+pub async fn init(context: &ProjectContext, options: InitOptions) -> Result<()> {
+    let mut config = if options.force || !context.config_path().exists() {
         context.default_config()
     } else {
         bail!(
@@ -58,20 +230,38 @@ pub async fn init(
             context.config_path().display()
         );
     };
-    if !sources.is_empty() {
-        config.sources.roots = sources;
+    if !options.sources.is_empty() {
+        config.sources.roots = options.sources;
     }
-    config.index.fulltext = !no_fulltext;
-    config.index.vector = !no_vector;
-    config.search.fulltext_enabled = !no_fulltext;
-    config.search.semantic_enabled = !no_vector;
+    config.index.body.enabled = options.body;
+    config.index.body.engine = options.body_engine;
+    config.index.body.fallback = options.body_fallback;
+    config.extraction.ocr = options.ocr;
+    config.index.fulltext.name = !options.no_fulltext;
+    config.index.fulltext.directory = !options.no_fulltext;
+    config.index.fulltext.metadata = !options.no_fulltext;
+    config.index.fulltext.body = options.body && !options.no_fulltext;
+    config.index.vector.identity = options.vector;
+    config.index.vector.body = false;
+    config.search.fulltext = config.index.fulltext.clone();
+    config.search.vector.identity = options.vector;
+    config.search.vector.body = false;
+    config.search.grep_body = options.body;
     config.validate()?;
-    config.write(&context.config_path(), force)?;
+    config.write(&context.config_path(), options.force)?;
 
     let control_dir = context.root.join(".bunbup");
     fs::create_dir_all(&control_dir)?;
-    write_control_file(&control_dir.join("schema.yaml"), SCHEMA_TEMPLATE, force)?;
-    write_control_file(&control_dir.join("purpose.md"), PURPOSE_TEMPLATE, force)?;
+    write_control_file(
+        &control_dir.join("schema.yaml"),
+        SCHEMA_TEMPLATE,
+        options.force,
+    )?;
+    write_control_file(
+        &control_dir.join("purpose.md"),
+        PURPOSE_TEMPLATE,
+        options.force,
+    )?;
     fs::create_dir_all(context.data_dir(&config))?;
 
     println!("initialized {}", context.root.display());
@@ -80,6 +270,397 @@ pub async fn init(
         println!("source: {}", source.display());
     }
     Ok(())
+}
+
+pub fn config_show(context: &ProjectContext, json: bool) -> Result<()> {
+    let config = context.load_config()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&config)?);
+    } else {
+        print!("{}", toml::to_string_pretty(&config)?);
+    }
+    Ok(())
+}
+
+pub fn config_list(context: &ProjectContext, json: bool) -> Result<()> {
+    let config = context.load_config()?;
+    let catalog = ConfigCatalog {
+        settings: SETTING_SPECS
+            .iter()
+            .map(|spec| ConfigCatalogEntry {
+                key: spec.key,
+                aliases: spec.aliases,
+                current: setting_current_value(&config, spec.key),
+                values: spec.values,
+                description: spec.description,
+            })
+            .collect(),
+        capabilities: CAPABILITY_SPECS
+            .iter()
+            .map(|spec| ConfigCatalogEntry {
+                key: spec.key,
+                aliases: spec.aliases,
+                current: capability_current_value(&config, spec.key).into(),
+                values: spec.values,
+                description: spec.description,
+            })
+            .collect(),
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&catalog)?);
+        return Ok(());
+    }
+
+    print_config_catalog_section(
+        "SETTINGS",
+        "Change with `bunbup config set KEY VALUE` or `bunbup config set KEY=VALUE`.",
+        &catalog.settings,
+    );
+    println!();
+    print_config_catalog_section(
+        "CAPABILITIES",
+        "Change with `bunbup config enable KEY` or `bunbup config disable KEY`.",
+        &catalog.capabilities,
+    );
+    Ok(())
+}
+
+fn print_config_catalog_section(title: &str, usage: &str, entries: &[ConfigCatalogEntry]) {
+    println!("{title}");
+    println!("{usage}");
+    for entry in entries {
+        println!(
+            "  {} = {}",
+            entry.key,
+            display_catalog_value(&entry.current)
+        );
+        println!("    values: {}", entry.values);
+        if !entry.aliases.is_empty() {
+            println!("    aliases: {}", entry.aliases.join(", "));
+        }
+        println!("    {}", entry.description);
+    }
+}
+
+fn display_catalog_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(value) => value.clone(),
+        serde_json::Value::Bool(value) => {
+            if *value {
+                "on".into()
+            } else {
+                "off".into()
+            }
+        }
+        serde_json::Value::Array(values) => values
+            .iter()
+            .map(display_catalog_value)
+            .collect::<Vec<_>>()
+            .join(","),
+        value => value.to_string(),
+    }
+}
+
+fn setting_current_value(config: &Config, key: &str) -> serde_json::Value {
+    match key {
+        "index.body.engine" => match config.index.body.engine {
+            BodyEngine::Xberg => "xberg".into(),
+            BodyEngine::Anydoc => "anydoc".into(),
+        },
+        "index.body.fallback" => config.index.body.fallback.into(),
+        "extraction.ocr_languages" => config.extraction.ocr_languages.clone().into(),
+        "index.extraction_workers" => config.index.extraction_workers.into(),
+        "index.queue_capacity" => config.index.queue_capacity.into(),
+        _ => unreachable!("setting catalog contains an unsupported key: {key}"),
+    }
+}
+
+fn capability_current_value(config: &Config, key: &str) -> bool {
+    match key {
+        "index.fulltext" => {
+            config.index.fulltext.name
+                && config.index.fulltext.directory
+                && config.index.fulltext.metadata
+        }
+        "index.fulltext.name" => config.index.fulltext.name,
+        "index.fulltext.directory" => config.index.fulltext.directory,
+        "index.fulltext.metadata" => config.index.fulltext.metadata,
+        "index.fulltext.body" => config.index.fulltext.body,
+        "index.vector.identity" => config.index.vector.identity,
+        "index.vector.body" => config.index.vector.body,
+        "index.body" => config.index.body.enabled,
+        "search.fulltext" => {
+            config.search.fulltext.name
+                && config.search.fulltext.directory
+                && config.search.fulltext.metadata
+        }
+        "search.fulltext.name" => config.search.fulltext.name,
+        "search.fulltext.directory" => config.search.fulltext.directory,
+        "search.fulltext.metadata" => config.search.fulltext.metadata,
+        "search.fulltext.body" => config.search.fulltext.body,
+        "search.vector.identity" => config.search.vector.identity,
+        "search.vector.body" => config.search.vector.body,
+        "search.body" => config.search.body_enabled,
+        "search.grep.body" => config.search.grep_body,
+        "ocr" => config.extraction.ocr,
+        _ => unreachable!("capability catalog contains an unsupported key: {key}"),
+    }
+}
+
+pub fn config_capabilities(
+    context: &ProjectContext,
+    capabilities: &[String],
+    enabled: bool,
+) -> Result<()> {
+    let mut config = context.load_config()?;
+    let mut canonical_capabilities = Vec::with_capacity(capabilities.len());
+    for capability in capabilities {
+        canonical_capabilities.push(set_capability(&mut config, capability, enabled)?);
+    }
+    config.validate()?;
+    config.save(&context.config_path())?;
+    for capability in canonical_capabilities {
+        println!(
+            "{} {}",
+            if enabled { "enabled" } else { "disabled" },
+            capability
+        );
+    }
+    println!("run `bunbup index` to apply pending index changes");
+    Ok(())
+}
+
+pub fn config_set(
+    context: &ProjectContext,
+    key_or_assignment: &str,
+    separate_value: Option<&str>,
+) -> Result<()> {
+    let (requested_key, value) = parse_config_assignment(key_or_assignment, separate_value)?;
+    let spec = find_config_key_spec(SETTING_SPECS, requested_key).with_context(|| {
+        format!("unknown setting {requested_key}; run `bunbup config list` to see supported keys")
+    })?;
+    let mut config = context.load_config()?;
+    match spec.key {
+        "index.body.engine" => config.index.body.engine = value.parse()?,
+        "index.body.fallback" => config.index.body.fallback = parse_bool(value)?,
+        "extraction.ocr_languages" => {
+            let languages: Vec<_> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect();
+            if languages.is_empty() {
+                bail!("extraction.ocr_languages must contain at least one language");
+            }
+            config.extraction.ocr_languages = languages;
+        }
+        "index.extraction_workers" => {
+            config.index.extraction_workers = value
+                .parse()
+                .with_context(|| format!("invalid index.extraction_workers value: {value}"))?;
+        }
+        "index.queue_capacity" => {
+            config.index.queue_capacity = value
+                .parse()
+                .with_context(|| format!("invalid index.queue_capacity value: {value}"))?;
+        }
+        _ => unreachable!("setting catalog contains an unsupported key: {}", spec.key),
+    }
+    config.validate()?;
+    config.save(&context.config_path())?;
+    println!("set {} = {value}", spec.key);
+    Ok(())
+}
+
+fn parse_config_assignment<'a>(
+    key_or_assignment: &'a str,
+    separate_value: Option<&'a str>,
+) -> Result<(&'a str, &'a str)> {
+    let (key, value) = match separate_value {
+        Some(_) if key_or_assignment.contains('=') => {
+            bail!("use either KEY VALUE or KEY=VALUE, not both")
+        }
+        Some(value) => (key_or_assignment, value),
+        None => key_or_assignment.split_once('=').with_context(|| {
+            "missing setting value; use `bunbup config set KEY VALUE` or `bunbup config set KEY=VALUE`"
+        })?,
+    };
+    let key = key.trim();
+    let value = value.trim();
+    if key.is_empty() || value.is_empty() {
+        bail!("setting key and value must not be empty");
+    }
+    Ok((key, value))
+}
+
+fn find_config_key_spec(
+    specs: &'static [ConfigKeySpec],
+    requested_key: &str,
+) -> Option<&'static ConfigKeySpec> {
+    specs
+        .iter()
+        .find(|spec| spec.key == requested_key || spec.aliases.contains(&requested_key))
+}
+
+fn parse_bool(value: &str) -> Result<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "on" | "1" | "yes" => Ok(true),
+        "false" | "off" | "0" | "no" => Ok(false),
+        _ => bail!("expected true/on or false/off, got {value}"),
+    }
+}
+
+fn set_capability(
+    config: &mut Config,
+    requested_capability: &str,
+    enabled: bool,
+) -> Result<&'static str> {
+    let spec = find_config_key_spec(CAPABILITY_SPECS, requested_capability).with_context(|| {
+        format!(
+            "unknown capability {requested_capability}; run `bunbup config list` to see supported keys"
+        )
+    })?;
+    match spec.key {
+        "index.fulltext" => {
+            config.index.fulltext.name = enabled;
+            config.index.fulltext.directory = enabled;
+            config.index.fulltext.metadata = enabled;
+            if !enabled {
+                config.search.fulltext.name = false;
+                config.search.fulltext.directory = false;
+                config.search.fulltext.metadata = false;
+            }
+        }
+        "index.fulltext.name" => {
+            config.index.fulltext.name = enabled;
+            if !enabled {
+                config.search.fulltext.name = false;
+            }
+        }
+        "index.fulltext.directory" => {
+            config.index.fulltext.directory = enabled;
+            if !enabled {
+                config.search.fulltext.directory = false;
+            }
+        }
+        "index.fulltext.metadata" => {
+            config.index.fulltext.metadata = enabled;
+            if !enabled {
+                config.search.fulltext.metadata = false;
+            }
+        }
+        "index.fulltext.body" => {
+            config.index.fulltext.body = enabled;
+            if enabled {
+                config.index.body.enabled = true;
+            } else {
+                config.search.fulltext.body = false;
+            }
+        }
+        "index.vector.identity" => {
+            config.index.vector.identity = enabled;
+            if !enabled {
+                config.search.vector.identity = false;
+            }
+        }
+        "index.vector.body" => {
+            config.index.vector.body = enabled;
+            if enabled {
+                config.index.body.enabled = true;
+            } else {
+                config.search.vector.body = false;
+            }
+        }
+        "index.body" => {
+            config.index.body.enabled = enabled;
+            if !enabled {
+                config.index.fulltext.body = false;
+                config.index.vector.body = false;
+                config.search.body_enabled = false;
+                config.search.grep_body = false;
+                config.search.fulltext.body = false;
+                config.search.vector.body = false;
+            }
+        }
+        "search.fulltext" => {
+            config.search.fulltext.name = enabled;
+            config.search.fulltext.directory = enabled;
+            config.search.fulltext.metadata = enabled;
+            if enabled {
+                config.index.fulltext.name = true;
+                config.index.fulltext.directory = true;
+                config.index.fulltext.metadata = true;
+            }
+        }
+        "search.fulltext.name" => {
+            config.search.fulltext.name = enabled;
+            if enabled {
+                config.index.fulltext.name = true;
+            }
+        }
+        "search.fulltext.directory" => {
+            config.search.fulltext.directory = enabled;
+            if enabled {
+                config.index.fulltext.directory = true;
+            }
+        }
+        "search.fulltext.metadata" => {
+            config.search.fulltext.metadata = enabled;
+            if enabled {
+                config.index.fulltext.metadata = true;
+            }
+        }
+        "search.fulltext.body" => {
+            config.search.fulltext.body = enabled;
+            if enabled {
+                config.index.body.enabled = true;
+                config.index.fulltext.body = true;
+            }
+        }
+        "search.vector.identity" => {
+            config.search.vector.identity = enabled;
+            if enabled {
+                config.index.vector.identity = true;
+            }
+        }
+        "search.vector.body" => {
+            config.search.vector.body = enabled;
+            if enabled {
+                config.index.body.enabled = true;
+                config.index.vector.body = true;
+            }
+        }
+        "search.body" => {
+            config.search.body_enabled = enabled;
+            if enabled {
+                config.index.body.enabled = true;
+                if !config.index.fulltext.body && !config.index.vector.body {
+                    config.index.fulltext.body = true;
+                }
+                config.search.fulltext.body = config.index.fulltext.body;
+                config.search.vector.body = config.index.vector.body;
+                config.search.grep_body = true;
+            } else {
+                config.search.fulltext.body = false;
+                config.search.vector.body = false;
+                config.search.grep_body = false;
+            }
+        }
+        "search.grep.body" => {
+            config.search.grep_body = enabled;
+            if enabled {
+                config.index.body.enabled = true;
+            }
+        }
+        "ocr" => config.extraction.ocr = enabled,
+        _ => unreachable!(
+            "capability catalog contains an unsupported key: {}",
+            spec.key
+        ),
+    }
+    Ok(spec.key)
 }
 
 pub async fn index(
@@ -244,12 +825,15 @@ pub async fn search(
     context: &ProjectContext,
     query: String,
     mode: SearchMode,
+    body_override: Option<bool>,
     limit: usize,
     explain: bool,
     json: bool,
 ) -> Result<()> {
     let config = context.load_config()?;
-    let results = search_engine::search(context, &config, &query, mode, limit, explain).await?;
+    let body_enabled = body_override.unwrap_or(config.search.body_enabled);
+    let results =
+        search_engine::search(context, &config, &query, mode, body_enabled, limit, explain).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&results)?);
         return Ok(());
@@ -290,6 +874,12 @@ pub async fn grep(
     json: bool,
 ) -> Result<()> {
     let config = context.load_config()?;
+    if !config.index.body.enabled {
+        bail!("body retrieval is unavailable; enable index.body and run `bunbup index`");
+    }
+    if !config.search.grep_body {
+        bail!("body grep retrieval is disabled; enable search.grep.body");
+    }
     let database =
         Database::open_active(&context.data_dir(&config), config.storage.lock_timeout_secs).await?;
     let files = database.list_files().await?;
@@ -410,7 +1000,7 @@ pub async fn lint(context: &ProjectContext) -> Result<()> {
         if !PathBuf::from(&file.path).exists() {
             problems.push(format!("source is missing: {}", file.path));
         }
-        if !PathBuf::from(&file.cache_path).exists() {
+        if !file.cache_path.is_empty() && !PathBuf::from(&file.cache_path).exists() {
             problems.push(format!("extracted cache is missing: {}", file.cache_path));
         }
     }

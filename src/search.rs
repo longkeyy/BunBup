@@ -56,16 +56,29 @@ pub async fn search(
     config: &Config,
     query: &str,
     mode: SearchMode,
+    body_enabled: bool,
     limit: usize,
     explain: bool,
 ) -> Result<Vec<SearchResult>> {
-    if mode == SearchMode::Fulltext && (!config.index.fulltext || !config.search.fulltext_enabled) {
-        bail!("full-text retrieval is disabled in project configuration");
+    let body_requested = mode == SearchMode::Grep || body_enabled;
+    if body_requested && !config.index.body.enabled {
+        bail!("body retrieval is unavailable; enable index.body and run `bunbup index`");
     }
-    if mode == SearchMode::Semantic && (!config.index.vector || !config.search.semantic_enabled) {
-        bail!("semantic retrieval is disabled in project configuration");
+    let identity_fulltext = config.search.fulltext.name
+        || config.search.fulltext.directory
+        || config.search.fulltext.metadata;
+    let body_fulltext = body_requested && config.search.fulltext.body;
+    if mode == SearchMode::Fulltext && !identity_fulltext && !body_fulltext {
+        bail!("no full-text search lane is enabled");
     }
-
+    let identity_vector = config.search.vector.identity;
+    let body_vector = body_requested && config.search.vector.body;
+    if mode == SearchMode::Semantic && !identity_vector && !body_vector {
+        bail!("no vector search lane is enabled");
+    }
+    if mode == SearchMode::Grep && !config.search.grep_body {
+        bail!("body grep retrieval is disabled; enable search.grep.body");
+    }
     let data_dir = context.data_dir(config);
     let database = Database::open_active(&data_dir, config.storage.lock_timeout_secs).await?;
     let candidate_limit = limit.max(config.search.semantic_candidates);
@@ -82,36 +95,47 @@ pub async fn search(
     if matches!(mode, SearchMode::Hybrid | SearchMode::Meta) {
         let exact = exact_identity(&database, query, candidate_limit).await?;
         add_file_lane(&mut accumulated, exact, "name-exact", 1000.0, 0.0);
+    }
 
-        let name = file_fts(&database, "name_fts", &fts_query, candidate_limit).await?;
-        add_file_lane(
-            &mut accumulated,
-            name,
-            "name",
-            config.search.name_weight,
-            config.search.rrf_k,
-        );
-        let directory = file_fts(&database, "dir_fts", &fts_query, candidate_limit).await?;
-        add_file_lane(
-            &mut accumulated,
-            directory,
-            "directory",
-            config.search.directory_weight,
-            config.search.rrf_k,
-        );
-        let metadata = file_fts(&database, "metadata_fts", &fts_query, candidate_limit).await?;
-        add_file_lane(
-            &mut accumulated,
-            metadata,
-            "metadata",
-            config.search.metadata_weight,
-            config.search.rrf_k,
-        );
+    if matches!(
+        mode,
+        SearchMode::Hybrid | SearchMode::Meta | SearchMode::Fulltext
+    ) {
+        if config.search.fulltext.name {
+            let name = file_fts(&database, "name_fts", &fts_query, candidate_limit).await?;
+            add_file_lane(
+                &mut accumulated,
+                name,
+                "name",
+                config.search.name_weight,
+                config.search.rrf_k,
+            );
+        }
+        if config.search.fulltext.directory {
+            let directory = file_fts(&database, "dir_fts", &fts_query, candidate_limit).await?;
+            add_file_lane(
+                &mut accumulated,
+                directory,
+                "directory",
+                config.search.directory_weight,
+                config.search.rrf_k,
+            );
+        }
+        if config.search.fulltext.metadata {
+            let metadata = file_fts(&database, "metadata_fts", &fts_query, candidate_limit).await?;
+            add_file_lane(
+                &mut accumulated,
+                metadata,
+                "metadata",
+                config.search.metadata_weight,
+                config.search.rrf_k,
+            );
+        }
     }
 
     if matches!(mode, SearchMode::Hybrid | SearchMode::Fulltext)
-        && config.index.fulltext
-        && config.search.fulltext_enabled
+        && body_requested
+        && config.search.fulltext.body
     {
         let rows = chunk_fts(&database, &fts_query, candidate_limit).await?;
         add_chunk_lane(
@@ -123,7 +147,10 @@ pub async fn search(
         );
     }
 
-    if matches!(mode, SearchMode::Hybrid | SearchMode::Grep) {
+    if matches!(mode, SearchMode::Hybrid | SearchMode::Grep)
+        && body_requested
+        && config.search.grep_body
+    {
         let files = database.list_files().await?;
         let rows = grep_files(
             &files,
@@ -146,36 +173,41 @@ pub async fn search(
         }
     }
 
-    if matches!(mode, SearchMode::Hybrid | SearchMode::Semantic)
-        && config.index.vector
-        && config.search.semantic_enabled
+    if matches!(mode, SearchMode::Hybrid | SearchMode::Semantic) && (identity_vector || body_vector)
     {
         let status = database.status().await?;
-        if status.identity_embeddings > 0 || status.content_embeddings > 0 {
+        if (identity_vector && status.identity_embeddings > 0)
+            || (body_vector && status.content_embeddings > 0)
+        {
             let mut embedder = FastEmbedProvider::load(
                 &config.embedding,
                 &data_dir.join("models/fastembed"),
                 false,
             )?;
             let vector = embedder.embed(vec![query.to_string()])?.remove(0);
-            let identity =
-                semantic_lane(&database, "identity_embedding", &vector, candidate_limit).await?;
-            add_semantic_lane(
-                &mut accumulated,
-                identity,
-                "identity-semantic",
-                config.search.identity_semantic_weight,
-                config.search.rrf_k,
-            );
-            let content =
-                semantic_lane(&database, "chunk_embedding", &vector, candidate_limit).await?;
-            add_semantic_lane(
-                &mut accumulated,
-                content,
-                "content-semantic",
-                config.search.content_semantic_weight,
-                config.search.rrf_k,
-            );
+            if identity_vector {
+                let identity =
+                    semantic_lane(&database, "identity_embedding", &vector, candidate_limit)
+                        .await?;
+                add_semantic_lane(
+                    &mut accumulated,
+                    identity,
+                    "identity-semantic",
+                    config.search.identity_semantic_weight,
+                    config.search.rrf_k,
+                );
+            }
+            if body_vector {
+                let content =
+                    semantic_lane(&database, "chunk_embedding", &vector, candidate_limit).await?;
+                add_semantic_lane(
+                    &mut accumulated,
+                    content,
+                    "content-semantic",
+                    config.search.content_semantic_weight,
+                    config.search.rrf_k,
+                );
+            }
         }
     }
 

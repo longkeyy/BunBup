@@ -149,6 +149,68 @@ impl Database {
         Ok(())
     }
 
+    pub async fn replace_chunks(&self, file_id: &str, chunks: &[ChunkRecord]) -> Result<()> {
+        self.client
+            .query("DELETE chunk WHERE file_id = $file_id")
+            .bind(("file_id", file_id.to_string()))
+            .await?
+            .check()?;
+        for chunk in chunks {
+            let _: Option<Value> = self
+                .client
+                .upsert(RecordId::new("chunk", chunk.chunk_id.clone()))
+                .content(chunk.clone())
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn replace_identity_embedding(
+        &self,
+        file_id: &str,
+        embedding: Option<&EmbeddingRecord>,
+    ) -> Result<()> {
+        self.client
+            .query("DELETE identity_embedding WHERE file_id = $file_id")
+            .bind(("file_id", file_id.to_string()))
+            .await?
+            .check()?;
+        if let Some(embedding) = embedding {
+            let _: Option<Value> = self
+                .client
+                .upsert(RecordId::new(
+                    "identity_embedding",
+                    embedding.embedding_id.clone(),
+                ))
+                .content(embedding.clone())
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn replace_chunk_embeddings(
+        &self,
+        file_id: &str,
+        embeddings: &[EmbeddingRecord],
+    ) -> Result<()> {
+        self.client
+            .query("DELETE chunk_embedding WHERE file_id = $file_id")
+            .bind(("file_id", file_id.to_string()))
+            .await?
+            .check()?;
+        for embedding in embeddings {
+            let _: Option<Value> = self
+                .client
+                .upsert(RecordId::new(
+                    "chunk_embedding",
+                    embedding.embedding_id.clone(),
+                ))
+                .content(embedding.clone())
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn remove_file(&self, file_id: &str) -> Result<()> {
         self.client
             .query(
@@ -193,7 +255,7 @@ impl Database {
         let mut response = self
             .client
             .query(
-                "SELECT file_id, path, name, tags, cache_path, content_hash, pipeline_signature, size, modified_ns, last_seen_at_ms FROM file",
+                "SELECT file_id, path, name, tags, mime_type, metadata, metadata_text, extraction_status, cache_path, content_hash, pipeline_signature, size, modified_ns, capabilities, last_seen_at_ms FROM file",
             )
             .await?;
         Ok(response.take(0)?)

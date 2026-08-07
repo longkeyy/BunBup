@@ -1,6 +1,6 @@
 # BunBup
 
-BunBup 是一个本地优先的混合文件搜索引擎。它读取原始资料，使用 Xberg 提取正文与元信息，将全文索引和向量索引写入嵌入式 SurrealDB，并通过 Rust CLI 返回结果。原始文件始终只读，不生成 Markdown Wiki 副本。
+BunBup 是一个本地优先的混合文件搜索引擎。默认只读取文件系统属性和轻量 MIME 元信息，并为文件名、目录和元信息建立全文索引；向量、正文和 OCR 默认关闭。正文索引需要显式启用，并可选择 Xberg 或 AnyDoc 作为主引擎。原始文件始终只读，不生成 Markdown Wiki 副本。
 
 ## 三层模型
 
@@ -33,43 +33,106 @@ sudo bunbup uninstall
 ```bash
 mkdir -p "$HOME/bunbup-test"
 bunbup --project "$HOME/bunbup-test" init --source /path/to/documents
-bunbup --project "$HOME/bunbup-test" model pull
 bunbup --project "$HOME/bunbup-test" index
-bunbup --project "$HOME/bunbup-test" search "向量数据库" --explain
-bunbup --project "$HOME/bunbup-test" grep "SurrealDB" -F -i
+bunbup --project "$HOME/bunbup-test" search "项目文件名" --explain
 bunbup --project "$HOME/bunbup-test" status
 bunbup --project "$HOME/bunbup-test" lint
 ```
 
-全文索引和向量索引默认都启用。若项目只需要文件名、目录、元信息、grep 或正文全文中的一部分能力，在初始化时持久化关闭：
+只有启用向量索引后才需要执行 `bunbup model pull`；metadata-only 默认流程不下载模型。
+
+正文索引默认关闭，此时不会调用 Xberg、AnyDoc 或 OCR，不写正文缓存、不分块，也不建立任何向量；仅建立文件名、目录和轻量元信息全文索引。初始化时传入 `--body` 才启用正文链路，`--vector` 显式启用身份向量：
 
 ```bash
 bunbup --project "$HOME/bunbup-test" init \
   --source /path/to/documents \
-  --no-vector
+  --body \
+  --body-engine anydoc
 
-# 同时关闭正文全文和向量索引
+# 启用正文与 OCR；OCR 语言默认是 chi_sim 和 eng
 bunbup --project "$HOME/bunbup-test" init \
   --source /path/to/documents \
-  --no-fulltext \
-  --no-vector
+  --body \
+  --ocr \
+  --vector
 ```
 
 对应配置如下；修改后下一次 `index` 会通过 pipeline signature 自动更新受影响记录：
 
 ```toml
 [index]
-fulltext = true
-vector = true
 extraction_workers = 4
 queue_capacity = 2
 
+[index.fulltext]
+name = true
+directory = true
+metadata = true
+body = false
+
+[index.vector]
+identity = false
+body = false
+
+[index.body]
+enabled = false
+engine = "xberg"
+fallback = true
+
 [search]
-fulltext_enabled = true
-semantic_enabled = true
+body_enabled = false
+grep_body = false
+
+[search.fulltext]
+name = true
+directory = true
+metadata = true
+body = false
+
+[search.vector]
+identity = false
+body = false
+
+[extraction]
+ocr = false
+ocr_languages = ["chi_sim", "eng"]
 ```
 
-`extraction_workers` 控制同时进行正文提取、分块和全文分词的文件数，默认取可用 CPU 核心数的一半且最多为 4。`queue_capacity` 控制等待下游 Embedding 和数据库写入的预取任务数。Embedding 始终复用一个模型实例，数据库也保持单写入器；调整这两个并发参数不会触发文件重新索引。
+配置通过 CLI 查看和修改，无需手动编辑 TOML：
+
+```bash
+# 第一次使用先查看全部可用键、当前值、取值范围和兼容别名
+bunbup config list
+bunbup config list --json
+
+bunbup config show
+bunbup config show --json
+
+bunbup config enable index.fulltext.name index.fulltext.metadata
+bunbup config disable search.fulltext.directory
+bunbup config enable index.vector.identity search.vector.identity
+
+bunbup config enable index.fulltext.body search.fulltext.body
+bunbup config enable index.vector.body search.vector.body
+bunbup config enable search.body
+bunbup config disable index.body
+
+bunbup config set index.body.engine anydoc
+bunbup config set index.body.fallback=true
+bunbup config enable ocr
+bunbup config set extraction.ocr_languages chi_sim,eng
+
+bunbup config set index.extraction_workers 4
+bunbup config set index.queue_capacity=2
+```
+
+`config set` 同时接受 `KEY VALUE` 和 `KEY=VALUE`。规范键与 `config show`
+中的 TOML 路径一致；旧的短键和常见字段名仍可作为别名，例如
+`index.workers`、`extraction_workers`、`index.queue` 和 `queue_capacity`。
+
+开启正文全文或正文向量会自动开启 `index.body`；关闭 `index.body` 会级联关闭并清理正文全文、正文向量和正文检索。配置命令只设置目标状态，随后执行 `bunbup index` 应用；daemon 会在下一轮扫描应用。
+
+`extraction_workers` 控制并行准备文件的数量，默认取可用 CPU 核心数的一半且最多为 4。正文关闭时这里只生成轻量元信息；正文开启时还负责 Xberg/AnyDoc 提取、分块和全文分词。`queue_capacity` 控制等待下游 Embedding 和数据库写入的预取任务数。Embedding 始终复用一个模型实例，数据库也保持单写入器；调整这两个并发参数不会触发文件重新索引。
 
 指定项目与数据源：
 
@@ -78,7 +141,7 @@ bunbup --project /path/to/project init --source /path/to/documents
 bunbup --project /path/to/project index /path/to/one/subtree
 ```
 
-`index` 不要求用户选择全量或增量：第一次运行会导入全部资料，以后自动跳过未变化文件，只更新内容或处理配置发生变化的记录。显式路径索引只更新该路径，不会删除其它索引记录；未指定路径时会扫描全部配置根目录，并在完整扫描成功后删除已经不存在的记录。
+`index` 不要求用户选择全量或增量：第一次运行会导入全部资料，以后自动跳过未变化文件。每个文件分别记录 metadata、各字段全文、正文、身份向量、正文向量和标签能力签名；配置变化时只补齐或清理变化的能力。扫描总是先处理新增和源文件变化记录，再处理旧记录的能力回填。显式路径索引只更新该路径，不会删除其它索引记录；未指定路径时会扫描全部配置根目录，并在完整扫描成功后删除已经不存在的记录。
 
 索引时默认会显示当前阶段、完成比例、已更新/未变化/失败数量、并发任务数、分块数、耗时和 ETA。终端中使用单行动态进度，输出被重定向时每 5 秒写一条心跳日志；进度同时原子保存到 `.data/index-state.json`，因此另一个终端执行 `bunbup status` 不需要等待 SurrealDB 锁即可看到当前扫描状态。
 
@@ -136,19 +199,19 @@ Windows 版本后续可使用同样的 `bunbup.exe install` 命令，默认目�
 
 `search` 支持以下模式：
 
-- `hybrid`：文件名、目录名、元信息、grep、全文和语义结果加权融合。
+- `hybrid`：默认融合已启用的文件名、目录名和元信息全文通道；启用身份向量后再加入身份语义，传入 `--body` 后加入已配置的正文通道。
 - `meta`：只搜索文件名、目录名和元信息。
-- `fulltext`：只搜索提取后的正文全文。
+- `fulltext`：搜索已启用的文件名、目录、元信息和可选正文全文通道；正文需要 `--body`。
 - `grep`：在正文缓存中做字面匹配。
-- `semantic`：搜索文件身份向量和正文分块向量。
+- `semantic`：搜索已启用的身份向量；传入 `--body` 后可同时搜索正文分块向量。
 
-混合模式优先精确文件名，然后按文件名、目录、元信息、grep、全文、语义的默认权重做加权 RRF。权重可在 `.bunbup/config.toml` 的 `[search]` 中调整。
+混合模式始终优先精确文件名，然后按各个已启用通道的权重做加权 RRF。显式加入正文后，再融合已启用的 grep、正文全文和正文语义。权重可在 `.bunbup/config.toml` 的 `[search]` 中调整。
 
-默认 `hybrid` 会自动混合项目中已建立且在 `[search]` 中启用的索引；没有向量数据时不会加载 embedding 模型。将 `fulltext_enabled` 或 `semantic_enabled` 持久化设为 `false` 可以保留索引但停止对应检索通道。显式请求被关闭的 `--mode fulltext` 或 `--mode semantic` 会返回清晰错误。
+`[search].body_enabled` 默认是 `false`，即使已经建立正文索引也不会在普通查询中使用。`--body` 为单次查询打开正文门控，`--no-body` 可临时覆盖持久化开启；具体使用哪些正文通道仍由 `search.fulltext.body`、`search.vector.body` 和 `search.grep_body` 决定。独立 `bunbup grep` 要求正文缓存和 grep 检索均已启用。
 
 ## 模型与提取
 
-默认 embedding 是 `sentence-transformers/all-MiniLM-L6-v2`，通过 FastEmbed/ONNX 在 Rust 进程内运行，维度为 384，不依赖 Ollama。当前支持 `AllMiniLML6V2` 和量化的 `AllMiniLML6V2Q` 两个 variant，通过 `[embedding]` 配置选择。
+默认配置不建立向量。启用向量后使用 `sentence-transformers/all-MiniLM-L6-v2`，通过 FastEmbed/ONNX 在 Rust 进程内运行，维度为 384，不依赖 Ollama。当前支持 `AllMiniLML6V2` 和量化的 `AllMiniLML6V2Q` 两个 variant，通过 `[embedding]` 配置选择。
 
 模型下载会断点续传，并在连接中断时自动重试。网络环境需要 Hugging Face 镜像时可在运行时指定，无需重新编译：
 
@@ -156,7 +219,7 @@ Windows 版本后续可使用同样的 `bunbup.exe install` 命令，默认目�
 HF_ENDPOINT=https://hf-mirror.com bunbup model pull
 ```
 
-标签默认由文件名、目录、元信息和正文生成候选，再通过 embedding 相关度和 MMR 去重，不调用 LLM。将 `enrichment.mode` 改成 `lexical` 可以跳过标签候选向量以加快索引，同时保留用于语义检索的文件与正文向量。
+标签默认由文件名、目录和元信息生成候选；启用正文后才加入正文候选，再通过 embedding 相关度和 MMR 去重，不调用 LLM。将 `enrichment.mode` 改成 `lexical` 可以跳过标签候选向量以加快索引，同时保留已启用的语义检索向量。
 
 可选的 Ollama 增强器可以用小型 LLM 扩展标签。默认策略仍是 `never`，所以基础索引和语义检索不依赖 Ollama。启用方式：
 
@@ -178,7 +241,23 @@ bunbup index
 
 `fallback` 只在本地标签数量不足时调用 LLM，并在服务不可用时继续索引；`always` 会处理每个变更文件，调用失败时报告错误。Qwen3.5 官方最小模型是 `qwen3.5:0.8b`，不存在 `qwen3.5:0.6b`；如需测试 0.6B，可将模型名改成另一个真实存在的 Ollama 模型，例如 `qwen3:0.6b`。
 
-Xberg 负责文本、PDF、Office、Excel、HTML、XML 和图片 OCR。音频与视频在首版禁用，但配置和 schema 中保留了扩展位。OCR 需要系统可用的 Tesseract 及相应语言包。
+正文关闭时 BunBup 完全不调用 Xberg、AnyDoc 或 OCR，仅根据路径和文件系统属性生成轻量 MIME 元信息。正文开启后可选择 Xberg 或 AnyDoc 作为主引擎；主引擎失败或不支持格式时默认回落到另一个。OCR 仍默认关闭，显式开启后默认语言是简体中文 `chi_sim` 与英文 `eng`：
+
+```bash
+bunbup init --source /path/to/documents --body --body-engine anydoc --ocr
+```
+
+也可以为已有项目修改配置，再执行普通增量索引：
+
+```toml
+bunbup config enable index.body
+bunbup config set index.body.engine anydoc
+bunbup config set index.body.fallback true
+bunbup config enable ocr
+bunbup index
+```
+
+AnyDoc 成功时不会再运行 Xberg；AnyDoc 不支持或失败时才回落 Xberg。Xberg 作为主引擎时同理，只有失败后才尝试 AnyDoc。解析失败不会丢失文件名和元信息记录，而会留下正文失败状态供后续扫描重试。修改主引擎、回落或 OCR 配置只让正文及其依赖能力失效，不会重建文件名全文或身份向量。中文 OCR 需要系统安装 Tesseract 的 `chi_sim` 语言包，英文需要 `eng`。
 
 ## 数据目录
 
@@ -189,7 +268,7 @@ Xberg 负责文本、PDF、Office、Excel、HTML、XML 和图片 OCR。音频与
   purpose.md
 .data/
   ACTIVE
-  cache/extracted/
+  cache/extracted/       # Xberg .txt 或 AnyDoc .md 正文缓存
   generations/<generation>/db/
   index-state.json
   logs/daemon.log
