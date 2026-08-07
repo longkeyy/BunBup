@@ -102,6 +102,22 @@ impl Database {
         Ok(())
     }
 
+    pub async fn upsert_files(&self, files: &[FileRecord]) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        self.client
+            .query(
+                "FOR $file IN $files { \
+                    UPSERT type::record('file', $file.file_id) CONTENT $file; \
+                 };",
+            )
+            .bind(("files", files.to_vec()))
+            .await?
+            .check()?;
+        Ok(())
+    }
+
     pub async fn replace_file_children(
         &self,
         file_id: &str,
@@ -225,32 +241,6 @@ impl Database {
         Ok(())
     }
 
-    pub async fn mark_file_seen(
-        &self,
-        file_id: &str,
-        size: u64,
-        modified_ns: u64,
-        pipeline_signature: &str,
-        seen_at_ms: u64,
-    ) -> Result<()> {
-        self.client
-            .query(
-                "UPDATE type::record('file', $file_id) SET \
-                    size = $size, \
-                    modified_ns = $modified_ns, \
-                    pipeline_signature = $pipeline_signature, \
-                    last_seen_at_ms = $seen_at_ms;",
-            )
-            .bind(("file_id", file_id.to_string()))
-            .bind(("size", size))
-            .bind(("modified_ns", modified_ns))
-            .bind(("pipeline_signature", pipeline_signature.to_string()))
-            .bind(("seen_at_ms", seen_at_ms))
-            .await?
-            .check()?;
-        Ok(())
-    }
-
     pub async fn list_files(&self) -> Result<Vec<FileSummary>> {
         let mut response = self
             .client
@@ -342,6 +332,72 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file_record(file_id: &str, path: &str, name: &str) -> FileRecord {
+        FileRecord {
+            file_id: file_id.into(),
+            root: "/tmp".into(),
+            path: path.into(),
+            relative_path: name.into(),
+            name: name.into(),
+            name_fts: name.into(),
+            stem: name.into(),
+            extension: "txt".into(),
+            dir_path: "/tmp".into(),
+            dir_fts: "tmp".into(),
+            mime_type: "text/plain".into(),
+            size: 1,
+            modified_ns: 1,
+            content_hash: String::new(),
+            pipeline_signature: "metadata".into(),
+            cache_path: String::new(),
+            metadata: serde_json::json!({"size": 1}),
+            metadata_text: "size 1".into(),
+            metadata_fts: "size 1".into(),
+            identity_text: name.into(),
+            tags: Vec::new(),
+            chunk_count: 0,
+            indexed_at_ms: 1,
+            last_seen_at_ms: 1,
+            extraction_status: "metadata-only".into(),
+            embedding_status: "disabled".into(),
+            enrichment_status: "lexical".into(),
+            capabilities: Default::default(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bulk_upsert_inserts_and_updates_file_records() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let database = Database::open_or_create_active(temporary.path(), 0).await?;
+        let first = file_record("one", "/tmp/one.txt", "one.txt");
+        let second = file_record("two", "/tmp/two.txt", "two.txt");
+
+        database.upsert_files(&[first.clone(), second]).await?;
+        assert_eq!(database.count("file").await?, 2);
+
+        let mut updated = first;
+        updated.name = "renamed.txt".into();
+        updated.name_fts = "renamed txt".into();
+        database.upsert_files(&[updated]).await?;
+        assert_eq!(database.count("file").await?, 2);
+        assert_eq!(
+            database.get_file("one").await?.map(|file| file.name),
+            Some("renamed.txt".into())
+        );
+        let mut response = database
+            .client
+            .query(
+                "SELECT file_id, search::score(0) AS score FROM file \
+                 WHERE name_fts @0@ $query ORDER BY score DESC",
+            )
+            .bind(("query", "renamed"))
+            .await?
+            .check()?;
+        let matches: Vec<Value> = response.take(0)?;
+        assert_eq!(matches.len(), 1);
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn waits_for_another_process_style_database_lock() -> Result<()> {

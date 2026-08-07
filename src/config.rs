@@ -153,6 +153,15 @@ impl Config {
         if self.index.extraction_workers == 0 {
             bail!("index.extraction_workers must be greater than zero");
         }
+        if self.index.writer.batch_records == 0 {
+            bail!("index.writer.batch_records must be greater than zero");
+        }
+        if self.index.writer.batch_bytes_mb == 0 {
+            bail!("index.writer.batch_bytes_mb must be greater than zero");
+        }
+        if self.index.writer.flush_interval_ms == 0 {
+            bail!("index.writer.flush_interval_ms must be greater than zero");
+        }
         if (self.index.fulltext.body || self.index.vector.body) && !self.index.body.enabled {
             bail!("body full-text/vector indexing requires index.body.enabled = true");
         }
@@ -249,6 +258,7 @@ pub struct IndexConfig {
     pub fulltext: FulltextLanes,
     pub vector: VectorLanes,
     pub body: BodyIndexConfig,
+    pub writer: IndexWriterConfig,
     pub extraction_workers: usize,
     pub queue_capacity: usize,
 }
@@ -259,8 +269,27 @@ impl Default for IndexConfig {
             fulltext: FulltextLanes::default(),
             vector: VectorLanes::default(),
             body: BodyIndexConfig::default(),
+            writer: IndexWriterConfig::default(),
             extraction_workers: default_extraction_workers(),
             queue_capacity: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct IndexWriterConfig {
+    pub batch_records: usize,
+    pub batch_bytes_mb: usize,
+    pub flush_interval_ms: u64,
+}
+
+impl Default for IndexWriterConfig {
+    fn default() -> Self {
+        Self {
+            batch_records: 1_000,
+            batch_bytes_mb: 16,
+            flush_interval_ms: 500,
         }
     }
 }
@@ -555,6 +584,9 @@ mod tests {
         assert!(config.index.fulltext.name);
         assert!(!config.index.fulltext.body);
         assert!(!config.index.vector.identity);
+        assert_eq!(config.index.writer.batch_records, 1_000);
+        assert_eq!(config.index.writer.batch_bytes_mb, 16);
+        assert_eq!(config.index.writer.flush_interval_ms, 500);
         assert!(!config.extraction.ocr);
         assert_eq!(config.extraction.ocr_languages, ["chi_sim", "eng"]);
         assert!(!config.search.body_enabled);
@@ -586,6 +618,40 @@ mod tests {
         assert!(!config.index.body.enabled);
         assert!(config.index.extraction_workers > 0);
         assert_eq!(config.index.queue_capacity, 2);
+        assert_eq!(config.index.writer, IndexWriterConfig::default());
+    }
+
+    #[test]
+    fn writer_thresholds_must_be_positive() {
+        let mut config = Config::default();
+        config.index.writer.batch_records = 0;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("batch_records")
+        );
+
+        config.index.writer.batch_records = 1;
+        config.index.writer.batch_bytes_mb = 0;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("batch_bytes_mb")
+        );
+
+        config.index.writer.batch_bytes_mb = 1;
+        config.index.writer.flush_interval_ms = 0;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("flush_interval_ms")
+        );
     }
 
     #[test]

@@ -64,6 +64,11 @@ bunbup --project "$HOME/bunbup-test" init \
 extraction_workers = 4
 queue_capacity = 2
 
+[index.writer]
+batch_records = 1000
+batch_bytes_mb = 16
+flush_interval_ms = 500
+
 [index.fulltext]
 name = true
 directory = true
@@ -124,6 +129,9 @@ bunbup config set extraction.ocr_languages chi_sim,eng
 
 bunbup config set index.extraction_workers 4
 bunbup config set index.queue_capacity=2
+bunbup config set index.writer.batch_records=1000
+bunbup config set index.writer.batch_bytes_mb=16
+bunbup config set index.writer.flush_interval_ms=500
 ```
 
 `config set` 同时接受 `KEY VALUE` 和 `KEY=VALUE`。规范键与 `config show`
@@ -132,7 +140,9 @@ bunbup config set index.queue_capacity=2
 
 开启正文全文或正文向量会自动开启 `index.body`；关闭 `index.body` 会级联关闭并清理正文全文、正文向量和正文检索。配置命令只设置目标状态，随后执行 `bunbup index` 应用；daemon 会在下一轮扫描应用。
 
-`extraction_workers` 控制并行准备文件的数量，默认取可用 CPU 核心数的一半且最多为 4。正文关闭时这里只生成轻量元信息；正文开启时还负责 Xberg/AnyDoc 提取、分块和全文分词。`queue_capacity` 控制等待下游 Embedding 和数据库写入的预取任务数。Embedding 始终复用一个模型实例，数据库也保持单写入器；调整这两个并发参数不会触发文件重新索引。
+`extraction_workers` 控制并行准备文件的数量，默认取可用 CPU 核心数的一半且最多为 4。正文关闭时这里只生成轻量元信息；正文开启时还负责 Xberg/AnyDoc 提取、分块和全文分词。`queue_capacity` 控制等待下游 Embedding 和数据库写入的预取任务数。Embedding 始终复用一个模型实例，数据库也保持单写入器；调整这些并发参数不会触发文件重新索引。
+
+数据库单写入器默认最多合并 `1000` 条文件记录，并在估算序列化大小达到 `16 MiB` 或等待达到 `500 ms` 时提前提交，三个阈值任一满足即 flush。大目录不建议把 `batch_records` 直接设置为十万；优先在 `500` 到 `5000` 之间基准测试，并用字节上限控制单次事务和 WAL 规模。完整扫描中未变化文件只计入 `unchanged`，不再产生数据库更新；文件删除仍由扫描得到的 `seen` 集合在 finalize 阶段处理。
 
 指定项目与数据源：
 
@@ -156,7 +166,7 @@ bunbup index --progress json --progress-interval 10
 
 ## 自动更新
 
-`watch` 在前台持续运行：启动后立即扫描一次，之后按间隔重新加载配置并扫描。普通文件先比较 `size + mtime + pipeline signature`；完全相同则只刷新 `last_seen_at_ms`，任一项变化才重新抽取正文、元信息、标签和向量。抽取后的正文 hash 用作缓存标识，不会为检测变化额外读取一遍大文件。只有无遍历和处理错误的完整扫描才会清理未发现记录，避免目录权限错误或临时磁盘断开造成误删。
+`watch` 在前台持续运行：启动后立即扫描一次，之后按间隔重新加载配置并扫描。普通文件先比较 `size + mtime + pipeline signature`；完全相同则跳过数据库写入，任一项变化才重新抽取正文、元信息、标签和向量。抽取后的正文 hash 用作缓存标识，不会为检测变化额外读取一遍大文件。只有无遍历和处理错误的完整扫描才会清理未发现记录，避免目录权限错误或临时磁盘断开造成误删。
 
 ```toml
 [watch]

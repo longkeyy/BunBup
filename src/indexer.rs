@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use ignore::WalkBuilder;
@@ -10,7 +10,7 @@ use serde::Serialize;
 use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
 
-use crate::config::{Config, ProjectContext};
+use crate::config::{Config, IndexWriterConfig, ProjectContext};
 use crate::database::{Database, now_ms};
 use crate::embedding::{EmbeddingProvider, FastEmbedProvider};
 use crate::extractor::{ExtractedFile, extract_file, lightweight_metadata};
@@ -105,11 +105,11 @@ pub async fn run_with_control(
     let mut seen = HashSet::new();
     let mut embedder = None;
     let pipeline = FilePipeline {
-        database: &database,
         config,
         data_dir: &data_dir,
         embedding_enabled: config.index.vector.identity || config.index.vector.body,
     };
+    let mut writer = FileBatchWriter::new(&database, &config.index.writer);
     let worker_config = Arc::new(config.clone());
     let worker_data_dir = Arc::new(data_dir.clone());
     let semaphore = Arc::new(Semaphore::new(config.index.extraction_workers));
@@ -140,28 +140,10 @@ pub async fn run_with_control(
             targets,
         );
         match inspection {
-            Ok(FileInspection::Unchanged {
-                file_id,
-                size,
-                modified_ns,
-                seen_at_ms,
-            }) => {
-                match database
-                    .mark_file_seen(&file_id, size, modified_ns, &pipeline_signature, seen_at_ms)
-                    .await
-                {
-                    Ok(()) => {
-                        report.unchanged += 1;
-                        if let Some(progress) = &control.progress {
-                            progress.unchanged();
-                        }
-                    }
-                    Err(error) => {
-                        record_failure(&mut report, &absolute, error);
-                        if let Some(progress) = &control.progress {
-                            progress.failed(false);
-                        }
-                    }
+            Ok(FileInspection::Unchanged) => {
+                report.unchanged += 1;
+                if let Some(progress) = &control.progress {
+                    progress.unchanged();
                 }
                 continue;
             }
@@ -189,13 +171,25 @@ pub async fn run_with_control(
             break;
         }
         while tasks.len() >= max_in_flight {
-            let Some(joined) = tasks.join_next().await else {
+            let joined = if writer.has_pending() {
+                tokio::select! {
+                    joined = tasks.join_next() => joined,
+                    _ = tokio::time::sleep(writer.time_until_flush()) => {
+                        writer.flush(&mut report, control.progress.as_ref()).await;
+                        continue;
+                    }
+                }
+            } else {
+                tasks.join_next().await
+            };
+            let Some(joined) = joined else {
                 break;
             };
             finish_prepared(
                 joined,
                 &pipeline,
                 &mut embedder,
+                &mut writer,
                 &mut report,
                 control.progress.as_ref(),
             )
@@ -228,16 +222,32 @@ pub async fn run_with_control(
         });
     }
 
-    while let Some(joined) = tasks.join_next().await {
+    while !tasks.is_empty() {
+        let joined = if writer.has_pending() {
+            tokio::select! {
+                joined = tasks.join_next() => joined,
+                _ = tokio::time::sleep(writer.time_until_flush()) => {
+                    writer.flush(&mut report, control.progress.as_ref()).await;
+                    continue;
+                }
+            }
+        } else {
+            tasks.join_next().await
+        };
+        let Some(joined) = joined else {
+            break;
+        };
         finish_prepared(
             joined,
             &pipeline,
             &mut embedder,
+            &mut writer,
             &mut report,
             control.progress.as_ref(),
         )
         .await;
     }
+    writer.flush(&mut report, control.progress.as_ref()).await;
 
     report.cancelled |= control.cancellation.is_cancelled();
 
@@ -287,12 +297,7 @@ async fn cleanup_extracted_cache(data_dir: &Path, database: &Database) -> Result
 
 enum FileInspection {
     Changed(Box<FileJob>),
-    Unchanged {
-        file_id: String,
-        size: u64,
-        modified_ns: u64,
-        seen_at_ms: u64,
-    },
+    Unchanged,
 }
 
 struct FileJob {
@@ -329,10 +334,158 @@ struct PreparedTaskResult {
 }
 
 struct FilePipeline<'a> {
-    database: &'a Database,
     config: &'a Config,
     data_dir: &'a Path,
     embedding_enabled: bool,
+}
+
+struct PendingDatabaseWrite {
+    path: PathBuf,
+    record: FileRecord,
+    chunk_records: Vec<ChunkRecord>,
+    identity_embedding: Option<EmbeddingRecord>,
+    chunk_embeddings: Vec<EmbeddingRecord>,
+    chunks_pending: bool,
+    identity_vector_pending: bool,
+    body_vector_pending: bool,
+    estimated_bytes: usize,
+}
+
+struct FileBatchWriter<'a> {
+    database: &'a Database,
+    max_records: usize,
+    max_bytes: usize,
+    flush_interval: Duration,
+    pending: Vec<PendingDatabaseWrite>,
+    pending_bytes: usize,
+    last_flush: Instant,
+}
+
+impl<'a> FileBatchWriter<'a> {
+    fn new(database: &'a Database, config: &IndexWriterConfig) -> Self {
+        Self {
+            database,
+            max_records: config.batch_records,
+            max_bytes: config.batch_bytes_mb.saturating_mul(1024 * 1024),
+            flush_interval: Duration::from_millis(config.flush_interval_ms),
+            pending: Vec::with_capacity(config.batch_records.min(4_096)),
+            pending_bytes: 0,
+            last_flush: Instant::now(),
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn time_until_flush(&self) -> Duration {
+        self.flush_interval
+            .saturating_sub(self.last_flush.elapsed())
+    }
+
+    async fn push(
+        &mut self,
+        write: PendingDatabaseWrite,
+        report: &mut IndexReport,
+        progress: Option<&ProgressTracker>,
+    ) {
+        let would_exceed_bytes = !self.pending.is_empty()
+            && self.pending_bytes.saturating_add(write.estimated_bytes) > self.max_bytes;
+        if self.pending.len() >= self.max_records
+            || would_exceed_bytes
+            || (!self.pending.is_empty() && self.last_flush.elapsed() >= self.flush_interval)
+        {
+            self.flush(report, progress).await;
+        }
+
+        self.pending_bytes = self.pending_bytes.saturating_add(write.estimated_bytes);
+        self.pending.push(write);
+        if self.pending.len() >= self.max_records || self.pending_bytes >= self.max_bytes {
+            self.flush(report, progress).await;
+        }
+    }
+
+    async fn flush(&mut self, report: &mut IndexReport, progress: Option<&ProgressTracker>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending);
+        self.pending_bytes = 0;
+        self.last_flush = Instant::now();
+        if let Some(progress) = progress {
+            progress.database(&pending[0].path);
+        }
+
+        let records = pending
+            .iter()
+            .map(|write| write.record.clone())
+            .collect::<Vec<_>>();
+        match self.database.upsert_files(&records).await {
+            Ok(()) => {
+                for write in pending {
+                    self.finish_write(write, false, report, progress).await;
+                }
+            }
+            Err(batch_error) => {
+                eprintln!(
+                    "warning: database batch of {} file records failed; retrying records individually: {batch_error:#}",
+                    pending.len()
+                );
+                for write in pending {
+                    self.finish_write(write, true, report, progress).await;
+                }
+            }
+        }
+    }
+
+    async fn finish_write(
+        &self,
+        write: PendingDatabaseWrite,
+        retry_file_upsert: bool,
+        report: &mut IndexReport,
+        progress: Option<&ProgressTracker>,
+    ) {
+        let result = async {
+            if retry_file_upsert {
+                self.database.upsert_file(&write.record).await?;
+            }
+            if write.chunks_pending {
+                self.database
+                    .replace_chunks(&write.record.file_id, &write.chunk_records)
+                    .await?;
+            }
+            if write.identity_vector_pending {
+                self.database
+                    .replace_identity_embedding(
+                        &write.record.file_id,
+                        write.identity_embedding.as_ref(),
+                    )
+                    .await?;
+            }
+            if write.body_vector_pending {
+                self.database
+                    .replace_chunk_embeddings(&write.record.file_id, &write.chunk_embeddings)
+                    .await?;
+            }
+            Result::<()>::Ok(())
+        }
+        .await;
+
+        match result {
+            Ok(()) => {
+                report.indexed += 1;
+                if let Some(progress) = progress {
+                    progress.indexed();
+                }
+            }
+            Err(error) => {
+                record_failure(report, &write.path, error);
+                if let Some(progress) = progress {
+                    progress.failed(true);
+                }
+            }
+        }
+    }
 }
 
 fn inspect_file(
@@ -349,13 +502,7 @@ fn inspect_file(
     let source_changed =
         existing.is_none_or(|file| file.size != size || file.modified_ns != modified_ns);
     if existing.is_some_and(|file| !source_changed && file.capabilities == targets) {
-        let file = existing.expect("existing file was checked");
-        return Ok(FileInspection::Unchanged {
-            file_id: file.file_id.clone(),
-            size,
-            modified_ns,
-            seen_at_ms,
-        });
+        return Ok(FileInspection::Unchanged);
     }
     Ok(FileInspection::Changed(Box::new(FileJob {
         root,
@@ -622,6 +769,7 @@ async fn finish_prepared(
     joined: std::result::Result<PreparedTaskResult, JoinError>,
     pipeline: &FilePipeline<'_>,
     embedder: &mut Option<FastEmbedProvider>,
+    writer: &mut FileBatchWriter<'_>,
     report: &mut IndexReport,
     progress: Option<&ProgressTracker>,
 ) {
@@ -655,13 +803,8 @@ async fn finish_prepared(
         }
     };
     let (path, prepared) = prepared;
-    match index_prepared_file(pipeline, prepared, embedder, progress).await {
-        Ok(()) => {
-            report.indexed += 1;
-            if let Some(progress) = progress {
-                progress.indexed();
-            }
-        }
+    match prepare_database_write(pipeline, prepared, embedder, progress).await {
+        Ok(write) => writer.push(write, report, progress).await,
         Err(error) => {
             record_failure(report, &path, error);
             if let Some(progress) = progress {
@@ -671,12 +814,12 @@ async fn finish_prepared(
     }
 }
 
-async fn index_prepared_file(
+async fn prepare_database_write(
     pipeline: &FilePipeline<'_>,
     mut prepared: PreparedFile,
     embedder: &mut Option<FastEmbedProvider>,
     progress: Option<&ProgressTracker>,
-) -> Result<()> {
+) -> Result<PendingDatabaseWrite> {
     let config = pipeline.config;
     if prepared.body_ready && !prepared.record.cache_path.is_empty() {
         fs::write(&prepared.record.cache_path, &prepared.content)?;
@@ -826,29 +969,18 @@ async fn index_prepared_file(
     prepared.record.indexed_at_ms = now_ms();
     prepared.record.embedding_status = embedding_status;
     prepared.record.enrichment_status = enrichment_status;
-    if let Some(progress) = progress {
-        progress.database(&prepared.path);
-    }
-    pipeline.database.upsert_file(&prepared.record).await?;
-    if prepared.chunks_pending {
-        pipeline
-            .database
-            .replace_chunks(&prepared.record.file_id, &prepared.chunk_records)
-            .await?;
-    }
-    if prepared.identity_vector_pending {
-        pipeline
-            .database
-            .replace_identity_embedding(&prepared.record.file_id, identity_embedding.as_ref())
-            .await?;
-    }
-    if prepared.body_vector_pending {
-        pipeline
-            .database
-            .replace_chunk_embeddings(&prepared.record.file_id, &chunk_embeddings)
-            .await?;
-    }
-    Ok(())
+    let estimated_bytes = serde_json::to_vec(&prepared.record)?.len();
+    Ok(PendingDatabaseWrite {
+        path: prepared.path,
+        record: prepared.record,
+        chunk_records: prepared.chunk_records,
+        identity_embedding,
+        chunk_embeddings,
+        chunks_pending: prepared.chunks_pending,
+        identity_vector_pending: prepared.identity_vector_pending,
+        body_vector_pending: prepared.body_vector_pending,
+        estimated_bytes,
+    })
 }
 
 fn record_failure(report: &mut IndexReport, path: &Path, error: anyhow::Error) {

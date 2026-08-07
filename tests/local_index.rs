@@ -30,6 +30,10 @@ fn full_and_scoped_incremental_search() -> Result<()> {
     assert!(config.contains("enabled = false"));
     assert!(config.contains("engine = \"xberg\""));
     assert!(config.contains("fallback = true"));
+    assert!(config.contains("[index.writer]"));
+    assert!(config.contains("batch_records = 1000"));
+    assert!(config.contains("batch_bytes_mb = 16"));
+    assert!(config.contains("flush_interval_ms = 500"));
     assert!(config.contains("identity = false"));
     assert!(config.contains("body_enabled = false"));
     assert!(config.contains("ocr = false"));
@@ -48,6 +52,7 @@ fn full_and_scoped_incremental_search() -> Result<()> {
     let catalog = stdout(&output);
     assert!(catalog.contains("index.extraction_workers"));
     assert!(catalog.contains("aliases: index.workers, extraction_workers"));
+    assert!(catalog.contains("index.writer.batch_records = 1000"));
     assert!(catalog.contains("index.fulltext.name = on"));
     let output = run(project.path(), &["config", "list", "--json"])?;
     let catalog: serde_json::Value = serde_json::from_slice(&output.stdout)?;
@@ -62,9 +67,21 @@ fn full_and_scoped_incremental_search() -> Result<()> {
 
     run(project.path(), &["config", "set", "extraction_workers=2"])?;
     run(project.path(), &["config", "set", "queue_capacity=1"])?;
+    run(project.path(), &["config", "set", "writer.batch_records=2"])?;
+    run(
+        project.path(),
+        &["config", "set", "index.writer.batch_bytes_mb=8"],
+    )?;
+    run(
+        project.path(),
+        &["config", "set", "index.writer.flush_interval_ms=250"],
+    )?;
     let output = run(project.path(), &["config", "show"])?;
     assert!(stdout(&output).contains("extraction_workers = 2"));
     assert!(stdout(&output).contains("queue_capacity = 1"));
+    assert!(stdout(&output).contains("batch_records = 2"));
+    assert!(stdout(&output).contains("batch_bytes_mb = 8"));
+    assert!(stdout(&output).contains("flush_interval_ms = 250"));
     let output = run(project.path(), &["index"])?;
     assert!(stdout(&output).contains("indexed=2"));
     assert!(stdout(&output).contains("workers=2 queue=1"));

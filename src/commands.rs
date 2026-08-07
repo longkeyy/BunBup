@@ -93,6 +93,24 @@ const SETTING_SPECS: &[ConfigKeySpec] = &[
         values: "integer >= 0",
         description: "Prepared-file queue capacity before embedding and database writes.",
     },
+    ConfigKeySpec {
+        key: "index.writer.batch_records",
+        aliases: &["writer.batch_records"],
+        values: "integer > 0",
+        description: "Maximum file records committed in one database batch.",
+    },
+    ConfigKeySpec {
+        key: "index.writer.batch_bytes_mb",
+        aliases: &["writer.batch_bytes_mb"],
+        values: "integer > 0",
+        description: "Maximum estimated serialized size of one database batch in MiB.",
+    },
+    ConfigKeySpec {
+        key: "index.writer.flush_interval_ms",
+        aliases: &["writer.flush_interval_ms"],
+        values: "integer > 0",
+        description: "Maximum time prepared records wait before a database batch is committed.",
+    },
 ];
 
 const CAPABILITY_SPECS: &[ConfigKeySpec] = &[
@@ -372,6 +390,9 @@ fn setting_current_value(config: &Config, key: &str) -> serde_json::Value {
         "extraction.ocr_languages" => config.extraction.ocr_languages.clone().into(),
         "index.extraction_workers" => config.index.extraction_workers.into(),
         "index.queue_capacity" => config.index.queue_capacity.into(),
+        "index.writer.batch_records" => config.index.writer.batch_records.into(),
+        "index.writer.batch_bytes_mb" => config.index.writer.batch_bytes_mb.into(),
+        "index.writer.flush_interval_ms" => config.index.writer.flush_interval_ms.into(),
         _ => unreachable!("setting catalog contains an unsupported key: {key}"),
     }
 }
@@ -465,6 +486,21 @@ pub fn config_set(
             config.index.queue_capacity = value
                 .parse()
                 .with_context(|| format!("invalid index.queue_capacity value: {value}"))?;
+        }
+        "index.writer.batch_records" => {
+            config.index.writer.batch_records = value
+                .parse()
+                .with_context(|| format!("invalid index.writer.batch_records value: {value}"))?;
+        }
+        "index.writer.batch_bytes_mb" => {
+            config.index.writer.batch_bytes_mb = value
+                .parse()
+                .with_context(|| format!("invalid index.writer.batch_bytes_mb value: {value}"))?;
+        }
+        "index.writer.flush_interval_ms" => {
+            config.index.writer.flush_interval_ms = value.parse().with_context(|| {
+                format!("invalid index.writer.flush_interval_ms value: {value}")
+            })?;
         }
         _ => unreachable!("setting catalog contains an unsupported key: {}", spec.key),
     }
