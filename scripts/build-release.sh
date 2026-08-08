@@ -7,6 +7,8 @@ MATRIX_TARGET_DIR="${BUNBUP_TARGET_DIR:-$ROOT_DIR/target/release-matrix}"
 WINDOWS_TARGET_DIR="${BUNBUP_WINDOWS_TARGET_DIR:-$ROOT_DIR/target/release-matrix-windows}"
 DIST_DIR="${BUNBUP_DIST_DIR:-$ROOT_DIR/dist}"
 LINUX_IMAGE_PREFIX="${BUNBUP_LINUX_IMAGE_PREFIX:-bunbup-release-linux}"
+ORT_VERSION="${BUNBUP_ORT_VERSION:-1.28.0}"
+ORT_CACHE_DIR="${BUNBUP_ORT_CACHE_DIR:-$ROOT_DIR/target/onnxruntime-$ORT_VERSION}"
 TARGETS=(
   aarch64-apple-darwin
   x86_64-unknown-linux-gnu
@@ -50,7 +52,9 @@ build_linux_target() {
   local image="$LINUX_IMAGE_PREFIX-$architecture"
   local cargo_home="$ROOT_DIR/target/docker-cargo-home"
   local container_home="$ROOT_DIR/target/docker-home-$architecture"
-  local linux_target_dir="$ROOT_DIR/target/release-matrix-$architecture"
+  # Keep compiled artifacts isolated by libc baseline; Cargo fingerprints do not
+  # account for the build container's glibc version.
+  local linux_target_dir="$ROOT_DIR/target/release-matrix-debian12-$architecture"
   mkdir -p "$cargo_home" "$container_home" "$linux_target_dir" "$MATRIX_TARGET_DIR/$target/release"
   docker build --platform "$platform" \
     --build-arg RUST_VERSION=1.95 \
@@ -60,7 +64,7 @@ build_linux_target() {
     --user "$(id -u):$(id -g)" \
     --env HOME="/work/target/docker-home-$architecture" \
     --env CARGO_HOME=/work/target/docker-cargo-home \
-    --env CARGO_TARGET_DIR="/work/target/release-matrix-$architecture" \
+    --env CARGO_TARGET_DIR="/work/target/release-matrix-debian12-$architecture" \
     --env CARGO_BUILD_JOBS="${BUNBUP_BUILD_JOBS:-1}" \
     --env CMAKE_BUILD_PARALLEL_LEVEL="${BUNBUP_CMAKE_BUILD_JOBS:-4}" \
     --volume "$ROOT_DIR:/work" \
@@ -83,13 +87,76 @@ package_target() {
   rm -rf "$package_dir"
   mkdir -p "$package_dir"
   cp "$source" "$package_dir/bunbup$extension"
+  package_onnx_runtime "$target" "$package_dir"
   cp "$ROOT_DIR/README.md" "$package_dir/README.md"
+  if [[ "$target" == *linux* ]]; then
+    cp "$ROOT_DIR/scripts/bunbup.service" "$package_dir/bunbup.service"
+  fi
   if [[ "$target" == *windows* ]]; then
     (cd "$DIST_DIR" && zip -qr "$package_name.zip" "$package_name")
   else
     COPYFILE_DISABLE=1 tar -C "$DIST_DIR" -czf "$DIST_DIR/$package_name.tar.gz" "$package_name"
   fi
   file "$package_dir/bunbup$extension"
+}
+
+package_onnx_runtime() {
+  local target="$1"
+  local package_dir="$2"
+  local asset archive extracted primary companion
+  case "$target" in
+    x86_64-unknown-linux-gnu)
+      asset="onnxruntime-linux-x64-$ORT_VERSION.tgz"
+      primary="libonnxruntime.so.$ORT_VERSION"
+      companion="libonnxruntime_providers_shared.so"
+      ;;
+    aarch64-unknown-linux-gnu)
+      asset="onnxruntime-linux-aarch64-$ORT_VERSION.tgz"
+      primary="libonnxruntime.so.$ORT_VERSION"
+      companion="libonnxruntime_providers_shared.so"
+      ;;
+    aarch64-apple-darwin)
+      asset="onnxruntime-osx-arm64-$ORT_VERSION.tgz"
+      primary="libonnxruntime.$ORT_VERSION.dylib"
+      companion="libonnxruntime_providers_shared.dylib"
+      ;;
+    x86_64-pc-windows-msvc)
+      asset="onnxruntime-win-x64-$ORT_VERSION.zip"
+      primary="onnxruntime.dll"
+      companion="onnxruntime_providers_shared.dll"
+      ;;
+    *)
+      echo "no ONNX Runtime package mapping for $target" >&2
+      exit 2
+      ;;
+  esac
+
+  mkdir -p "$ORT_CACHE_DIR"
+  archive="$ORT_CACHE_DIR/$asset"
+  if [[ ! -f "$archive" ]]; then
+    curl --fail --location --retry 5 --retry-all-errors \
+      --output "$archive" \
+      "https://github.com/microsoft/onnxruntime/releases/download/v$ORT_VERSION/$asset"
+  fi
+  extracted="$ORT_CACHE_DIR/${asset%.tgz}"
+  extracted="${extracted%.zip}"
+  if [[ ! -d "$extracted" ]]; then
+    if [[ "$asset" == *.zip ]]; then
+      unzip -q "$archive" -d "$ORT_CACHE_DIR"
+    else
+      tar -xzf "$archive" -C "$ORT_CACHE_DIR"
+    fi
+  fi
+
+  mkdir -p "$package_dir/lib"
+  case "$target" in
+    *windows*) cp "$extracted/lib/$primary" "$package_dir/lib/onnxruntime.dll" ;;
+    *apple*) cp -L "$extracted/lib/$primary" "$package_dir/lib/libonnxruntime.dylib" ;;
+    *) cp -L "$extracted/lib/$primary" "$package_dir/lib/libonnxruntime.so" ;;
+  esac
+  if [[ -f "$extracted/lib/$companion" ]]; then
+    cp -L "$extracted/lib/$companion" "$package_dir/lib/$companion"
+  fi
 }
 
 write_checksums() {

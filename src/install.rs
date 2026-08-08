@@ -3,41 +3,56 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::runtime;
+
 pub fn install(directory: Option<&Path>, force: bool) -> Result<()> {
     let source = std::env::current_exe().context("cannot locate the running BunBup executable")?;
     let target = target_path(directory)?;
+    let already_installed = same_file(&source, &target);
 
-    if same_file(&source, &target) {
-        println!("already installed: {}", target.display());
-        return Ok(());
-    }
-    if target.exists() && !force {
+    if !already_installed && target.exists() && !force {
         bail!(
             "{} already exists; pass --force to replace it",
             target.display()
         );
     }
 
-    let parent = target
-        .parent()
-        .context("installation target has no parent directory")?;
-    fs::create_dir_all(parent)
-        .with_context(|| permission_hint("create installation directory", parent))?;
-    let temporary = parent.join(temporary_name());
-    fs::copy(&source, &temporary)
-        .with_context(|| permission_hint("copy BunBup executable", parent))?;
-    set_executable(&temporary)?;
-    if target.exists() {
-        fs::remove_file(&target)
-            .with_context(|| permission_hint("replace BunBup executable", &target))?;
+    if !already_installed {
+        let parent = target
+            .parent()
+            .context("installation target has no parent directory")?;
+        fs::create_dir_all(parent)
+            .with_context(|| permission_hint("create installation directory", parent))?;
+        let temporary = parent.join(temporary_name());
+        fs::copy(&source, &temporary)
+            .with_context(|| permission_hint("copy BunBup executable", parent))?;
+        set_executable(&temporary)?;
+        if target.exists() {
+            fs::remove_file(&target)
+                .with_context(|| permission_hint("replace BunBup executable", &target))?;
+        }
+        fs::rename(&temporary, &target)
+            .with_context(|| permission_hint("finish BunBup installation", &target))?;
     }
-    fs::rename(&temporary, &target)
-        .with_context(|| permission_hint("finish BunBup installation", &target))?;
+
+    install_runtime(&source, &target)?;
 
     #[cfg(windows)]
-    add_windows_user_path(parent)?;
+    add_windows_user_path(
+        target
+            .parent()
+            .context("installation target has no parent directory")?,
+    )?;
 
-    println!("installed: {}", target.display());
+    println!(
+        "{}: {}",
+        if already_installed {
+            "already installed"
+        } else {
+            "installed"
+        },
+        target.display()
+    );
     println!("run: bunbup --help");
     Ok(())
 }
@@ -45,6 +60,7 @@ pub fn install(directory: Option<&Path>, force: bool) -> Result<()> {
 pub fn uninstall(directory: Option<&Path>) -> Result<()> {
     let target = target_path(directory)?;
     if !target.exists() {
+        uninstall_runtime(&target)?;
         println!("not installed: {}", target.display());
         return Ok(());
     }
@@ -62,7 +78,73 @@ pub fn uninstall(directory: Option<&Path>) -> Result<()> {
     fs::remove_file(&target)
         .with_context(|| permission_hint("remove BunBup executable", &target))?;
 
+    uninstall_runtime(&target)?;
+
     println!("uninstalled: {}", target.display());
+    Ok(())
+}
+
+fn install_runtime(source_executable: &Path, target_executable: &Path) -> Result<()> {
+    let source_directory = runtime::packaged_runtime_directory(source_executable)?;
+    let primary_source = source_directory.join(runtime::onnx_runtime_library_name());
+    if !primary_source.is_file() {
+        return Ok(());
+    }
+
+    let target_directory = runtime::installed_runtime_directory(target_executable)?;
+    fs::create_dir_all(&target_directory)
+        .with_context(|| permission_hint("create ONNX Runtime directory", &target_directory))?;
+    copy_runtime_file(
+        &primary_source,
+        &target_directory.join(runtime::onnx_runtime_library_name()),
+    )?;
+    for name in runtime::onnx_runtime_companion_names() {
+        let source = source_directory.join(name);
+        if source.is_file() {
+            copy_runtime_file(&source, &target_directory.join(name))?;
+        }
+    }
+    println!("runtime: {}", target_directory.display());
+    Ok(())
+}
+
+fn copy_runtime_file(source: &Path, target: &Path) -> Result<()> {
+    let parent = target
+        .parent()
+        .context("ONNX Runtime target has no parent directory")?;
+    let temporary = parent.join(format!(
+        ".{}.install",
+        target
+            .file_name()
+            .context("ONNX Runtime target has no file name")?
+            .to_string_lossy()
+    ));
+    fs::copy(source, &temporary)
+        .with_context(|| permission_hint("copy ONNX Runtime library", parent))?;
+    if target.exists() {
+        fs::remove_file(target)
+            .with_context(|| permission_hint("replace ONNX Runtime library", target))?;
+    }
+    fs::rename(&temporary, target)
+        .with_context(|| permission_hint("finish ONNX Runtime installation", target))?;
+    Ok(())
+}
+
+fn uninstall_runtime(target_executable: &Path) -> Result<()> {
+    let directory = runtime::installed_runtime_directory(target_executable)?;
+    for name in std::iter::once(runtime::onnx_runtime_library_name())
+        .chain(runtime::onnx_runtime_companion_names().iter().copied())
+    {
+        let path = directory.join(name);
+        if path.exists() {
+            fs::remove_file(&path)
+                .with_context(|| permission_hint("remove ONNX Runtime library", &path))?;
+        }
+    }
+    if directory.is_dir() && fs::read_dir(&directory)?.next().is_none() {
+        fs::remove_dir(&directory)
+            .with_context(|| permission_hint("remove ONNX Runtime directory", &directory))?;
+    }
     Ok(())
 }
 

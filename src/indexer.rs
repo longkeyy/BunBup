@@ -15,7 +15,9 @@ use crate::database::{Database, now_ms};
 use crate::embedding::{EmbeddingProvider, FastEmbedProvider};
 use crate::extractor::{ExtractedFile, extract_file, lightweight_metadata};
 use crate::llm::{TagInput, extract_tags, merge_tags, should_enrich};
-use crate::model::{CapabilityState, ChunkRecord, EmbeddingRecord, FileRecord, FileSummary};
+use crate::model::{
+    CapabilityState, ChunkRecord, EmbeddingRecord, FileRecord, FileScanState, FileSummary,
+};
 use crate::progress::{CancellationToken, ProgressTracker};
 use crate::tags::{TagCandidate, candidates, rank_lexical, rank_with_embeddings};
 use crate::text::{TextChunk, chunks, sha256_text, tokenize_for_fts};
@@ -23,8 +25,10 @@ use crate::text::{TextChunk, chunks, sha256_text, tokenize_for_fts};
 #[derive(Debug, Default, Serialize)]
 pub struct IndexReport {
     pub generation: String,
+    pub storage_engine: String,
     pub extraction_workers: usize,
     pub queue_capacity: usize,
+    pub write_batch_size: usize,
     pub discovered: usize,
     pub indexed: usize,
     pub unchanged: usize,
@@ -38,6 +42,7 @@ pub struct IndexReport {
 pub struct RunControl {
     pub cancellation: CancellationToken,
     pub progress: Option<ProgressTracker>,
+    pub database: Option<Database>,
 }
 
 impl RunControl {
@@ -45,6 +50,7 @@ impl RunControl {
         Self {
             cancellation,
             progress: Some(progress),
+            database: None,
         }
     }
 }
@@ -81,6 +87,7 @@ pub async fn run_with_control(
     let mut report = IndexReport {
         extraction_workers: config.index.extraction_workers,
         queue_capacity: config.index.queue_capacity,
+        write_batch_size: config.storage.write_batch_size,
         discovered: discovery.paths.len(),
         cancelled: control.cancellation.is_cancelled(),
         ..Default::default()
@@ -89,20 +96,29 @@ pub async fn run_with_control(
         return Ok(report);
     }
 
-    let database =
-        Database::open_or_create_active(&data_dir, config.storage.lock_timeout_secs).await?;
+    let database = match control.database.clone() {
+        Some(database) => database,
+        None => {
+            Database::open_or_create_active(
+                &data_dir,
+                config.storage.lock_timeout_secs,
+                config.storage.engine,
+            )
+            .await?
+        }
+    };
     report.generation.clone_from(&database.generation);
+    report.storage_engine = database.engine.as_str().to_string();
     if let Some(progress) = &control.progress {
         progress.set_generation(&database.generation);
         progress.set_stage("inspect");
     }
-    let existing = database
-        .list_files()
+    let mut existing = database
+        .list_file_scan_states()
         .await?
         .into_iter()
         .map(|file| (file.path.clone(), file))
         .collect::<HashMap<_, _>>();
-    let mut seen = HashSet::new();
     let mut embedder = None;
     let pipeline = FilePipeline {
         config,
@@ -121,29 +137,48 @@ pub async fn run_with_control(
     let mut tasks = JoinSet::new();
     let mut priority_jobs = Vec::new();
     let mut backfill_jobs = Vec::new();
+    let mut unchanged_batch = Vec::with_capacity(config.storage.write_batch_size);
+    let scan_seen_at_ms = now_ms();
 
-    for (root, path) in discovery.paths {
+    for discovered in discovery.paths {
         if control.cancellation.is_cancelled() {
             report.cancelled = true;
             break;
         }
-        let absolute = path.canonicalize().unwrap_or(path.clone());
+        let DiscoveredFile {
+            root,
+            path: absolute,
+            size,
+            modified_ns,
+        } = discovered;
         let path_string = absolute.to_string_lossy().into_owned();
-        seen.insert(path_string.clone());
+        let previous = existing.remove(&path_string);
         let targets = target_capabilities(config, &absolute)?;
         let pipeline_signature = capability_signature(&targets)?;
         let inspection = inspect_file(
             root,
             absolute.clone(),
-            existing.get(&path_string),
+            size,
+            modified_ns,
+            previous.as_ref(),
             &pipeline_signature,
             targets,
         );
         match inspection {
-            Ok(FileInspection::Unchanged) => {
-                report.unchanged += 1;
-                if let Some(progress) = &control.progress {
-                    progress.unchanged();
+            Ok(FileInspection::Unchanged { file_id }) => {
+                unchanged_batch.push(SeenFile {
+                    file_id,
+                    path: absolute,
+                });
+                if unchanged_batch.len() >= config.storage.write_batch_size {
+                    flush_seen_batch(
+                        &database,
+                        &mut unchanged_batch,
+                        scan_seen_at_ms,
+                        &mut report,
+                        control.progress.as_ref(),
+                    )
+                    .await;
                 }
                 continue;
             }
@@ -164,6 +199,23 @@ pub async fn run_with_control(
             }
         }
     }
+
+    flush_seen_batch(
+        &database,
+        &mut unchanged_batch,
+        scan_seen_at_ms,
+        &mut report,
+        control.progress.as_ref(),
+    )
+    .await;
+
+    hydrate_existing_files(
+        &database,
+        &mut priority_jobs,
+        &mut backfill_jobs,
+        config.storage.write_batch_size,
+    )
+    .await?;
 
     for job in priority_jobs.into_iter().chain(backfill_jobs) {
         if control.cancellation.is_cancelled() {
@@ -263,7 +315,7 @@ pub async fn run_with_control(
         if let Some(progress) = &control.progress {
             progress.set_stage("finalize");
         }
-        for file in existing.values().filter(|file| !seen.contains(&file.path)) {
+        for file in existing.values() {
             database.remove_file(&file.file_id).await?;
             report.removed += 1;
             if let Some(progress) = &control.progress {
@@ -278,11 +330,10 @@ pub async fn run_with_control(
 
 async fn cleanup_extracted_cache(data_dir: &Path, database: &Database) -> Result<()> {
     let referenced: HashSet<PathBuf> = database
-        .list_files()
+        .list_cache_paths()
         .await?
         .into_iter()
-        .filter(|file| !file.cache_path.is_empty())
-        .map(|file| PathBuf::from(file.cache_path))
+        .map(PathBuf::from)
         .collect();
     let cache_dir = data_dir.join("cache/extracted");
     for entry in fs::read_dir(&cache_dir)? {
@@ -297,7 +348,12 @@ async fn cleanup_extracted_cache(data_dir: &Path, database: &Database) -> Result
 
 enum FileInspection {
     Changed(Box<FileJob>),
-    Unchanged,
+    Unchanged { file_id: String },
+}
+
+struct SeenFile {
+    file_id: String,
+    path: PathBuf,
 }
 
 struct FileJob {
@@ -308,6 +364,7 @@ struct FileJob {
     seen_at_ms: u64,
     pipeline_signature: String,
     targets: CapabilityState,
+    existing_file_id: Option<String>,
     existing: Option<FileSummary>,
     source_changed: bool,
 }
@@ -491,18 +548,20 @@ impl<'a> FileBatchWriter<'a> {
 fn inspect_file(
     root: PathBuf,
     path: PathBuf,
-    existing: Option<&FileSummary>,
+    size: u64,
+    modified_ns: u64,
+    existing: Option<&FileScanState>,
     pipeline_signature: &str,
     targets: CapabilityState,
 ) -> Result<FileInspection> {
-    let metadata = fs::metadata(&path)?;
-    let size = metadata.len();
-    let modified_ns = metadata_modified_ns(&metadata);
     let seen_at_ms = now_ms();
     let source_changed =
         existing.is_none_or(|file| file.size != size || file.modified_ns != modified_ns);
     if existing.is_some_and(|file| !source_changed && file.capabilities == targets) {
-        return Ok(FileInspection::Unchanged);
+        let file = existing.expect("existing file was checked");
+        return Ok(FileInspection::Unchanged {
+            file_id: file.file_id.clone(),
+        });
     }
     Ok(FileInspection::Changed(Box::new(FileJob {
         root,
@@ -512,9 +571,78 @@ fn inspect_file(
         seen_at_ms,
         pipeline_signature: pipeline_signature.to_string(),
         targets,
-        existing: existing.cloned(),
+        existing_file_id: existing.map(|file| file.file_id.clone()),
+        existing: None,
         source_changed,
     })))
+}
+
+async fn hydrate_existing_files(
+    database: &Database,
+    priority_jobs: &mut [Box<FileJob>],
+    backfill_jobs: &mut [Box<FileJob>],
+    batch_size: usize,
+) -> Result<()> {
+    let file_ids = priority_jobs
+        .iter()
+        .chain(backfill_jobs.iter())
+        .filter_map(|job| job.existing_file_id.clone())
+        .collect::<Vec<_>>();
+    let mut files = HashMap::with_capacity(file_ids.len());
+    for batch in file_ids.chunks(batch_size) {
+        for file in database.list_files_by_id(batch).await? {
+            files.insert(file.file_id.clone(), file);
+        }
+    }
+    for job in priority_jobs.iter_mut().chain(backfill_jobs.iter_mut()) {
+        let Some(file_id) = &job.existing_file_id else {
+            continue;
+        };
+        job.existing = Some(files.remove(file_id).with_context(|| {
+            format!(
+                "indexed file disappeared while hydrating scan state: {}",
+                job.path.display()
+            )
+        })?);
+    }
+    Ok(())
+}
+
+async fn flush_seen_batch(
+    database: &Database,
+    batch: &mut Vec<SeenFile>,
+    seen_at_ms: u64,
+    report: &mut IndexReport,
+    progress: Option<&ProgressTracker>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let file_ids = batch
+        .iter()
+        .map(|file| file.file_id.clone())
+        .collect::<Vec<_>>();
+    match database.mark_files_seen(&file_ids, seen_at_ms).await {
+        Ok(()) => {
+            report.unchanged += batch.len();
+            if let Some(progress) = progress {
+                progress.unchanged_by(batch.len());
+            }
+        }
+        Err(error) => {
+            let message = format!("{error:#}");
+            for file in batch.iter() {
+                report.failed += 1;
+                report
+                    .failures
+                    .push(format!("{}: {message}", file.path.display()));
+                if let Some(progress) = progress {
+                    progress.failed(false);
+                }
+            }
+        }
+    }
+    batch.clear();
 }
 
 async fn prepare_file(job: FileJob, config: &Config, data_dir: &Path) -> Result<PreparedFile> {
@@ -526,6 +654,7 @@ async fn prepare_file(job: FileJob, config: &Config, data_dir: &Path) -> Result<
         seen_at_ms,
         pipeline_signature,
         targets,
+        existing_file_id: _,
         existing,
         source_changed,
     } = job;
@@ -1070,8 +1199,15 @@ fn metadata_modified_ns(metadata: &fs::Metadata) -> u64 {
 }
 
 struct Discovery {
-    paths: Vec<(PathBuf, PathBuf)>,
+    paths: Vec<DiscoveredFile>,
     errors: Vec<String>,
+}
+
+struct DiscoveredFile {
+    root: PathBuf,
+    path: PathBuf,
+    size: u64,
+    modified_ns: u64,
 }
 
 fn discover(
@@ -1094,7 +1230,8 @@ fn discover(
             .hidden(!config.sources.include_hidden)
             .follow_links(config.sources.follow_symlinks)
             .git_ignore(true)
-            .git_exclude(true);
+            .git_exclude(true)
+            .add_custom_ignore_filename(".bunignore");
         for entry in builder.build() {
             if control.cancellation.is_cancelled() {
                 break;
@@ -1123,16 +1260,21 @@ fn discover(
             if metadata.len() > max_size {
                 continue;
             }
-            let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-            if seen.insert(canonical.clone()) {
-                output.push((root.clone(), canonical));
+            let path = path.to_path_buf();
+            if seen.insert(path.clone()) {
+                output.push(DiscoveredFile {
+                    root: root.clone(),
+                    path,
+                    size: metadata.len(),
+                    modified_ns: metadata_modified_ns(&metadata),
+                });
                 if let Some(progress) = &control.progress {
                     progress.discovered();
                 }
             }
         }
     }
-    output.sort_by(|left, right| left.1.cmp(&right.1));
+    output.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(Discovery {
         paths: output,
         errors,
@@ -1145,7 +1287,8 @@ fn is_excluded(path: &Path, data_dir: &Path, excludes: &[String]) -> bool {
     }
     path.components().any(|component| {
         let value = component.as_os_str().to_string_lossy();
-        excludes.iter().any(|excluded| excluded == &value)
+        matches!(value.as_ref(), ".bunbup" | ".data" | ".bunignore")
+            || excludes.iter().any(|excluded| excluded == &value)
     })
 }
 
@@ -1216,13 +1359,12 @@ mod tests {
         fs::write(&path, "identity only")?;
         let metadata = fs::metadata(&path)?;
         let config = Config::default();
-        let existing = FileSummary {
+        let existing = FileScanState {
             file_id: "file-1".into(),
             path: path.to_string_lossy().into_owned(),
             size: metadata.len(),
             modified_ns: metadata_modified_ns(&metadata),
             capabilities: target_capabilities(&config, &path)?,
-            ..Default::default()
         };
 
         let mut vector_config = config;
@@ -1232,6 +1374,8 @@ mod tests {
         let inspection = inspect_file(
             temporary.path().to_path_buf(),
             path,
+            metadata.len(),
+            metadata_modified_ns(&metadata),
             Some(&existing),
             &signature,
             targets,

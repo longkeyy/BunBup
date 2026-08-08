@@ -1,5 +1,5 @@
 ARG RUST_VERSION=1.95
-FROM ubuntu:24.04
+FROM debian:12-slim
 ARG RUST_VERSION
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -8,7 +8,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PATH=/usr/local/cargo/bin:$PATH
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl \
+    && apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \

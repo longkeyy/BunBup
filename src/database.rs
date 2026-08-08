@@ -5,16 +5,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use surrealdb::Surreal;
-use surrealdb::engine::local::{Db, SurrealKv};
+use surrealdb::engine::local::{Db, RocksDb, SurrealKv};
 use surrealdb::types::{RecordId, SurrealValue, Value};
 
-use crate::model::{ChunkRecord, EmbeddingRecord, FileRecord, FileSummary, StatusReport};
+use crate::config::StorageEngine;
+use crate::model::{
+    ChunkRecord, EmbeddingRecord, FileRecord, FileScanState, FileSummary, StatusReport,
+};
 
 pub type Client = Surreal<Db>;
 
+#[derive(Clone)]
 pub struct Database {
     pub client: Client,
     pub generation: String,
+    pub engine: StorageEngine,
 }
 
 impl Database {
@@ -23,14 +28,19 @@ impl Database {
         Self::open_generation(data_dir, &generation, lock_timeout_secs).await
     }
 
-    pub async fn open_or_create_active(data_dir: &Path, lock_timeout_secs: u64) -> Result<Self> {
-        let generation = ensure_active_generation(data_dir)?;
+    pub async fn open_or_create_active(
+        data_dir: &Path,
+        lock_timeout_secs: u64,
+        preferred_engine: StorageEngine,
+    ) -> Result<Self> {
+        let generation = ensure_active_generation(data_dir, preferred_engine)?;
         Self::open_generation(data_dir, &generation, lock_timeout_secs).await
     }
 
-    pub async fn create_generation(data_dir: &Path) -> Result<Self> {
+    pub async fn create_generation(data_dir: &Path, engine: StorageEngine) -> Result<Self> {
         fs::create_dir_all(data_dir.join("generations"))?;
         let generation = format!("gen-{}", now_ms());
+        write_generation_engine(data_dir, &generation, engine)?;
         Self::open_generation(data_dir, &generation, 0).await
     }
 
@@ -39,13 +49,18 @@ impl Database {
         generation: &str,
         lock_timeout_secs: u64,
     ) -> Result<Self> {
+        let engine = generation_engine(data_dir, generation)?;
         let db_path = generation_db_path(data_dir, generation);
         fs::create_dir_all(&db_path)?;
         let location = db_path.to_string_lossy().into_owned();
         let started = Instant::now();
         let timeout = Duration::from_secs(lock_timeout_secs);
         let client = loop {
-            match Surreal::new::<SurrealKv>(location.clone()).await {
+            let result = match engine {
+                StorageEngine::RocksDb => Surreal::new::<RocksDb>(location.clone()).await,
+                StorageEngine::SurrealKv => Surreal::new::<SurrealKv>(location.clone()).await,
+            };
+            match result {
                 Ok(client) => break client,
                 Err(error) if database_is_locked(&error) && started.elapsed() < timeout => {
                     std::thread::sleep(Duration::from_millis(250));
@@ -53,7 +68,8 @@ impl Database {
                 Err(error) => {
                     return Err(error).with_context(|| {
                         format!(
-                            "cannot open embedded SurrealDB after waiting {}s",
+                            "cannot open embedded SurrealDB {} generation after waiting {}s",
+                            engine.as_str(),
                             started.elapsed().as_secs()
                         )
                     });
@@ -64,6 +80,7 @@ impl Database {
         let database = Self {
             client,
             generation: generation.to_string(),
+            engine,
         };
         database.ensure_schema().await?;
         Ok(database)
@@ -241,12 +258,81 @@ impl Database {
         Ok(())
     }
 
+    pub async fn mark_files_seen(&self, file_ids: &[String], seen_at_ms: u64) -> Result<()> {
+        if file_ids.is_empty() {
+            return Ok(());
+        }
+        let record_ids = file_ids
+            .iter()
+            .map(|file_id| RecordId::new("file", file_id.clone()))
+            .collect::<Vec<_>>();
+        self.client
+            .query("UPDATE $record_ids SET last_seen_at_ms = $seen_at_ms RETURN NONE;")
+            .bind(("record_ids", record_ids))
+            .bind(("seen_at_ms", seen_at_ms))
+            .await?
+            .check()?;
+        Ok(())
+    }
+
     pub async fn list_files(&self) -> Result<Vec<FileSummary>> {
         let mut response = self
             .client
             .query(
                 "SELECT file_id, path, name, tags, mime_type, metadata, metadata_text, extraction_status, cache_path, content_hash, pipeline_signature, size, modified_ns, capabilities, last_seen_at_ms FROM file",
             )
+            .await?;
+        Ok(response.take(0)?)
+    }
+
+    pub async fn list_files_page(&self, offset: usize, limit: usize) -> Result<Vec<FileSummary>> {
+        let mut response = self
+            .client
+            .query(
+                "SELECT file_id, path, name, tags, mime_type, metadata, metadata_text, \
+                    extraction_status, cache_path, content_hash, pipeline_signature, size, \
+                    modified_ns, capabilities, last_seen_at_ms FROM file \
+                 ORDER BY path START $offset LIMIT $limit",
+            )
+            .bind(("offset", offset))
+            .bind(("limit", limit))
+            .await?;
+        Ok(response.take(0)?)
+    }
+
+    pub async fn list_file_scan_states(&self) -> Result<Vec<FileScanState>> {
+        let mut response = self
+            .client
+            .query("SELECT file_id, path, size, modified_ns, capabilities FROM file")
+            .await?;
+        Ok(response.take(0)?)
+    }
+
+    pub async fn list_files_by_id(&self, file_ids: &[String]) -> Result<Vec<FileSummary>> {
+        if file_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let record_ids = file_ids
+            .iter()
+            .map(|file_id| RecordId::new("file", file_id.clone()))
+            .collect::<Vec<_>>();
+        let mut response = self
+            .client
+            .query(
+                "SELECT file_id, path, name, tags, mime_type, metadata, metadata_text, \
+                    extraction_status, cache_path, content_hash, pipeline_signature, size, \
+                    modified_ns, capabilities, last_seen_at_ms \
+                 FROM file WHERE id IN $record_ids",
+            )
+            .bind(("record_ids", record_ids))
+            .await?;
+        Ok(response.take(0)?)
+    }
+
+    pub async fn list_cache_paths(&self) -> Result<Vec<String>> {
+        let mut response = self
+            .client
+            .query("SELECT VALUE cache_path FROM file WHERE cache_path != ''")
             .await?;
         Ok(response.take(0)?)
     }
@@ -262,6 +348,7 @@ impl Database {
     pub async fn status(&self) -> Result<StatusReport> {
         Ok(StatusReport {
             generation: self.generation.clone(),
+            storage_engine: self.engine.as_str().to_string(),
             files: self.count("file").await?,
             chunks: self.count("chunk").await?,
             identity_embeddings: self.count("identity_embedding").await?,
@@ -282,8 +369,11 @@ impl Database {
 }
 
 fn database_is_locked(error: &surrealdb::Error) -> bool {
-    let message = error.to_string();
-    message.contains("LOCK") && message.contains("locked by another process")
+    let message = error.to_string().to_ascii_lowercase();
+    message.contains("lock")
+        && (message.contains("another process")
+            || message.contains("resource temporarily unavailable")
+            || message.contains("no locks available"))
 }
 
 pub fn promote_generation(data_dir: &Path, generation: &str) -> Result<()> {
@@ -305,17 +395,51 @@ pub fn active_generation(data_dir: &Path) -> Result<String> {
     Ok(generation.trim().to_string())
 }
 
-fn ensure_active_generation(data_dir: &Path) -> Result<String> {
+fn ensure_active_generation(data_dir: &Path, engine: StorageEngine) -> Result<String> {
     match active_generation(data_dir) {
         Ok(generation) => Ok(generation),
         Err(_) => {
             fs::create_dir_all(data_dir.join("generations"))?;
             let generation = format!("gen-{}", now_ms());
+            write_generation_engine(data_dir, &generation, engine)?;
             fs::create_dir_all(generation_db_path(data_dir, &generation))?;
             promote_generation(data_dir, &generation)?;
             Ok(generation)
         }
     }
+}
+
+fn generation_engine(data_dir: &Path, generation: &str) -> Result<StorageEngine> {
+    let path = generation_engine_path(data_dir, generation);
+    if !path.exists() {
+        // Generations created before engine markers were introduced used SurrealKV.
+        return Ok(StorageEngine::SurrealKv);
+    }
+    let value = fs::read_to_string(&path)
+        .with_context(|| format!("cannot read storage engine marker {}", path.display()))?;
+    value.trim().parse().with_context(|| {
+        format!(
+            "invalid storage engine marker {}: {:?}",
+            path.display(),
+            value.trim()
+        )
+    })
+}
+
+fn write_generation_engine(data_dir: &Path, generation: &str, engine: StorageEngine) -> Result<()> {
+    let path = generation_engine_path(data_dir, generation);
+    let parent = path
+        .parent()
+        .with_context(|| format!("generation marker has no parent: {}", path.display()))?;
+    fs::create_dir_all(parent)?;
+    let temporary = parent.join("ENGINE.tmp");
+    fs::write(&temporary, engine.as_str())?;
+    fs::rename(&temporary, path)?;
+    Ok(())
+}
+
+fn generation_engine_path(data_dir: &Path, generation: &str) -> PathBuf {
+    data_dir.join("generations").join(generation).join("ENGINE")
 }
 
 fn generation_db_path(data_dir: &Path, generation: &str) -> PathBuf {
@@ -332,6 +456,61 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_generation_without_marker_uses_surreal_kv() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let generation = "gen-legacy";
+        fs::create_dir_all(generation_db_path(temporary.path(), generation))?;
+        assert_eq!(
+            generation_engine(temporary.path(), generation)?,
+            StorageEngine::SurrealKv
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn generation_engine_marker_is_round_tripped() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let generation = "gen-rocks";
+        write_generation_engine(temporary.path(), generation, StorageEngine::RocksDb)?;
+        assert_eq!(
+            generation_engine(temporary.path(), generation)?,
+            StorageEngine::RocksDb
+        );
+        assert_eq!(
+            fs::read_to_string(generation_engine_path(temporary.path(), generation))?,
+            "rocksdb"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refreshes_multiple_seen_timestamps_with_one_query() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let database =
+            Database::open_or_create_active(temporary.path(), 0, StorageEngine::SurrealKv).await?;
+        database
+            .client
+            .query(
+                "CREATE file:one SET last_seen_at_ms = 1; \
+                 CREATE file:two SET last_seen_at_ms = 2;",
+            )
+            .await?
+            .check()?;
+
+        database
+            .mark_files_seen(&["one".to_string(), "two".to_string()], 42)
+            .await?;
+        let mut response = database
+            .client
+            .query("SELECT VALUE last_seen_at_ms FROM file ORDER BY last_seen_at_ms")
+            .await?
+            .check()?;
+        let timestamps: Vec<u64> = response.take(0)?;
+        assert_eq!(timestamps, [42, 42]);
+        Ok(())
+    }
 
     fn file_record(file_id: &str, path: &str, name: &str) -> FileRecord {
         FileRecord {
@@ -369,7 +548,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bulk_upsert_inserts_and_updates_file_records() -> Result<()> {
         let temporary = tempfile::tempdir()?;
-        let database = Database::open_or_create_active(temporary.path(), 0).await?;
+        let database =
+            Database::open_or_create_active(temporary.path(), 0, StorageEngine::SurrealKv).await?;
         let first = file_record("one", "/tmp/one.txt", "one.txt");
         let second = file_record("two", "/tmp/two.txt", "two.txt");
 
@@ -402,7 +582,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn waits_for_another_process_style_database_lock() -> Result<()> {
         let temporary = tempfile::tempdir()?;
-        let first = Database::open_or_create_active(temporary.path(), 0).await?;
+        let first =
+            Database::open_or_create_active(temporary.path(), 0, StorageEngine::SurrealKv).await?;
         let path = temporary.path().to_path_buf();
         let started = Instant::now();
         let waiting = tokio::spawn(async move { Database::open_active(&path, 2).await });

@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::cli::{ProgressMode, SearchMode};
-use crate::config::{BodyEngine, Config, ProjectContext};
+use crate::config::{BodyEngine, Config, ProjectContext, StorageEngine};
 use crate::database::{Database, active_generation, now_ms};
 use crate::embedding::{EmbeddingProvider, FastEmbedProvider};
 use crate::progress::{CancellationToken, IndexState, ProgressSession};
@@ -64,6 +64,30 @@ struct ConfigKeySpec {
 
 const SETTING_SPECS: &[ConfigKeySpec] = &[
     ConfigKeySpec {
+        key: "services.token",
+        aliases: &["mcp.token"],
+        values: "string",
+        description: "Project MCP token; an empty token allows anonymous access.",
+    },
+    ConfigKeySpec {
+        key: "services.bind",
+        aliases: &["mcp.bind"],
+        values: "IP address",
+        description: "Default MCP HTTP listen address.",
+    },
+    ConfigKeySpec {
+        key: "services.port",
+        aliases: &["mcp.port"],
+        values: "1..65535",
+        description: "Last successful or configured MCP HTTP port.",
+    },
+    ConfigKeySpec {
+        key: "watch.interval_secs",
+        aliases: &["watch.interval"],
+        values: "integer > 0",
+        description: "Seconds between automatic scans.",
+    },
+    ConfigKeySpec {
         key: "index.body.engine",
         aliases: &["body.engine"],
         values: "xberg | anydoc",
@@ -92,6 +116,18 @@ const SETTING_SPECS: &[ConfigKeySpec] = &[
         aliases: &["index.queue", "queue_capacity"],
         values: "integer >= 0",
         description: "Prepared-file queue capacity before embedding and database writes.",
+    },
+    ConfigKeySpec {
+        key: "storage.engine",
+        aliases: &["database.engine", "db.engine"],
+        values: "rocksdb | surrealkv",
+        description: "Embedded engine for newly created generations; existing generations keep their recorded engine.",
+    },
+    ConfigKeySpec {
+        key: "storage.write_batch_size",
+        aliases: &["storage.batch_size", "database.batch_size", "db.batch_size"],
+        values: "integer > 0",
+        description: "Maximum unchanged-file timestamps refreshed by one database update.",
     },
     ConfigKeySpec {
         key: "index.writer.batch_records",
@@ -382,6 +418,10 @@ fn display_catalog_value(value: &serde_json::Value) -> String {
 
 fn setting_current_value(config: &Config, key: &str) -> serde_json::Value {
     match key {
+        "services.token" => config.services.token.clone().into(),
+        "services.bind" => config.services.bind.clone().into(),
+        "services.port" => config.services.port.into(),
+        "watch.interval_secs" => config.watch.interval_secs.into(),
         "index.body.engine" => match config.index.body.engine {
             BodyEngine::Xberg => "xberg".into(),
             BodyEngine::Anydoc => "anydoc".into(),
@@ -390,6 +430,8 @@ fn setting_current_value(config: &Config, key: &str) -> serde_json::Value {
         "extraction.ocr_languages" => config.extraction.ocr_languages.clone().into(),
         "index.extraction_workers" => config.index.extraction_workers.into(),
         "index.queue_capacity" => config.index.queue_capacity.into(),
+        "storage.engine" => config.storage.engine.as_str().into(),
+        "storage.write_batch_size" => config.storage.write_batch_size.into(),
         "index.writer.batch_records" => config.index.writer.batch_records.into(),
         "index.writer.batch_bytes_mb" => config.index.writer.batch_bytes_mb.into(),
         "index.writer.flush_interval_ms" => config.index.writer.flush_interval_ms.into(),
@@ -463,6 +505,18 @@ pub fn config_set(
     })?;
     let mut config = context.load_config()?;
     match spec.key {
+        "services.token" => config.services.token = value.to_string(),
+        "services.bind" => config.services.bind = value.to_string(),
+        "services.port" => {
+            config.services.port = value
+                .parse()
+                .with_context(|| format!("invalid services.port value: {value}"))?
+        }
+        "watch.interval_secs" => {
+            config.watch.interval_secs = value
+                .parse()
+                .with_context(|| format!("invalid watch.interval_secs value: {value}"))?
+        }
         "index.body.engine" => config.index.body.engine = value.parse()?,
         "index.body.fallback" => config.index.body.fallback = parse_bool(value)?,
         "extraction.ocr_languages" => {
@@ -486,6 +540,12 @@ pub fn config_set(
             config.index.queue_capacity = value
                 .parse()
                 .with_context(|| format!("invalid index.queue_capacity value: {value}"))?;
+        }
+        "storage.engine" => config.storage.engine = value.parse::<StorageEngine>()?,
+        "storage.write_batch_size" => {
+            config.storage.write_batch_size = value
+                .parse()
+                .with_context(|| format!("invalid storage.write_batch_size value: {value}"))?;
         }
         "index.writer.batch_records" => {
             config.index.writer.batch_records = value
@@ -734,7 +794,7 @@ pub async fn index(
     session.finish(final_state, None)?;
     println!("generation: {}", report.generation);
     println!(
-        "discovered={} indexed={} unchanged={} removed={} failed={} cancelled={} workers={} queue={}",
+        "discovered={} indexed={} unchanged={} removed={} failed={} cancelled={} workers={} queue={} engine={} write_batch={}",
         report.discovered,
         report.indexed,
         report.unchanged,
@@ -742,7 +802,9 @@ pub async fn index(
         report.failed,
         report.cancelled,
         report.extraction_workers,
-        report.queue_capacity
+        report.queue_capacity,
+        report.storage_engine,
+        report.write_batch_size
     );
     for failure in &report.failures {
         eprintln!("failed: {failure}");
@@ -954,6 +1016,7 @@ pub async fn status(context: &ProjectContext, json: bool) -> Result<()> {
 struct ProjectStatus {
     index: Option<IndexState>,
     generation: Option<String>,
+    storage_engine: Option<String>,
     files: Option<usize>,
     chunks: Option<usize>,
     identity_embeddings: Option<usize>,
@@ -965,6 +1028,7 @@ impl ProjectStatus {
         Self {
             index,
             generation: None,
+            storage_engine: None,
             files: None,
             chunks: None,
             identity_embeddings: None,
@@ -976,6 +1040,7 @@ impl ProjectStatus {
         Self {
             index,
             generation: Some(report.generation),
+            storage_engine: Some(report.storage_engine),
             files: Some(report.files),
             chunks: Some(report.chunks),
             identity_embeddings: Some(report.identity_embeddings),
@@ -1003,6 +1068,10 @@ fn print_project_status(report: &ProjectStatus, json: bool) -> Result<()> {
     println!(
         "generation: {}",
         report.generation.as_deref().unwrap_or("-")
+    );
+    println!(
+        "storage engine: {}",
+        report.storage_engine.as_deref().unwrap_or("-")
     );
     println!("files: {}", report.files.unwrap_or_default());
     println!("chunks: {}", report.chunks.unwrap_or_default());

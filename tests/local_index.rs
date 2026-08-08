@@ -21,11 +21,23 @@ fn full_and_scoped_incremental_search() -> Result<()> {
         manual.join("filename-first.txt"),
         "Filename matching is the primary retrieval lane.",
     )?;
+    fs::write(
+        project.path().join("outside-raw.txt"),
+        "must not be indexed",
+    )?;
+    fs::write(project.path().join("raw/.bunignore"), "ignored.txt\n")?;
+    fs::write(
+        project.path().join("raw/ignored.txt"),
+        "must also be ignored",
+    )?;
 
     run(project.path(), &["--data-dir", "state", "init"])?;
     let config_path = project.path().join(".bunbup/config.toml");
     let config = fs::read_to_string(&config_path)?;
     assert!(config.contains("data_dir = \"state\""));
+    assert!(config.contains("roots = [\"raw\"]"));
+    assert!(config.contains("engine = \"rocksdb\""));
+    assert!(config.contains("write_batch_size = 1000"));
     assert!(config.contains("[index.body]"));
     assert!(config.contains("enabled = false"));
     assert!(config.contains("engine = \"xberg\""));
@@ -54,19 +66,25 @@ fn full_and_scoped_incremental_search() -> Result<()> {
     assert!(catalog.contains("aliases: index.workers, extraction_workers"));
     assert!(catalog.contains("index.writer.batch_records = 1000"));
     assert!(catalog.contains("index.fulltext.name = on"));
+    assert!(catalog.contains("storage.engine = rocksdb"));
+    assert!(catalog.contains("storage.write_batch_size = 1000"));
     let output = run(project.path(), &["config", "list", "--json"])?;
     let catalog: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    assert_eq!(catalog["settings"][3]["key"], "index.extraction_workers");
-    assert!(
-        catalog["settings"][3]["current"]
-            .as_u64()
-            .is_some_and(|workers| workers > 0)
-    );
+    let workers = catalog["settings"]
+        .as_array()
+        .and_then(|settings| {
+            settings
+                .iter()
+                .find(|setting| setting["key"] == "index.extraction_workers")
+        })
+        .expect("index.extraction_workers setting");
+    assert!(workers["current"].as_u64().is_some_and(|value| value > 0));
     assert_eq!(catalog["capabilities"][1]["key"], "index.fulltext.name");
     assert_eq!(catalog["capabilities"][1]["current"], true);
 
     run(project.path(), &["config", "set", "extraction_workers=2"])?;
     run(project.path(), &["config", "set", "queue_capacity=1"])?;
+    run(project.path(), &["config", "set", "storage.batch_size=2"])?;
     run(project.path(), &["config", "set", "writer.batch_records=2"])?;
     run(
         project.path(),
@@ -79,12 +97,14 @@ fn full_and_scoped_incremental_search() -> Result<()> {
     let output = run(project.path(), &["config", "show"])?;
     assert!(stdout(&output).contains("extraction_workers = 2"));
     assert!(stdout(&output).contains("queue_capacity = 1"));
+    assert!(stdout(&output).contains("write_batch_size = 2"));
     assert!(stdout(&output).contains("batch_records = 2"));
     assert!(stdout(&output).contains("batch_bytes_mb = 8"));
     assert!(stdout(&output).contains("flush_interval_ms = 250"));
     let output = run(project.path(), &["index"])?;
     assert!(stdout(&output).contains("indexed=2"));
     assert!(stdout(&output).contains("workers=2 queue=1"));
+    assert!(stdout(&output).contains("engine=rocksdb write_batch=2"));
     let progress: serde_json::Value = serde_json::from_str(&fs::read_to_string(
         project.path().join("state/index-state.json"),
     )?)?;
@@ -93,6 +113,8 @@ fn full_and_scoped_incremental_search() -> Result<()> {
     assert_eq!(progress["completed"], 2);
     let output = run(project.path(), &["status", "--json"])?;
     assert!(stdout(&output).contains("\"chunks\": 0"));
+    assert!(stdout(&output).contains("\"storage_engine\": \"rocksdb\""));
+    assert!(stdout(&output).contains("\"files\": 2"));
 
     let output = run(project.path(), &["search", "surreal", "--mode", "hybrid"])?;
     assert!(stdout(&output).contains("surreal-vector-search.md"));
@@ -164,13 +186,22 @@ fn enabling_body_and_anydoc_supplements_metadata_only_records() -> Result<()> {
         project.path().join("raw/readme.txt"),
         "plain text remains on the existing extraction pipeline",
     )?;
-    run(project.path(), &["init"])?;
+    let output = Command::new(env!("CARGO_BIN_EXE_bunbup"))
+        .arg("init")
+        .arg(project.path())
+        .output()?;
+    if !output.status.success() {
+        bail!(
+            "bunbup init shortcut failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     let output = run(project.path(), &["index"])?;
     assert!(stdout(&output).contains("indexed=2"));
     let output = run(project.path(), &["status", "--json"])?;
     assert!(stdout(&output).contains("\"chunks\": 0"));
     assert_eq!(
-        fs::read_dir(project.path().join(".data/cache/extracted"))?.count(),
+        fs::read_dir(project.path().join(".bunbup/data/cache/extracted"))?.count(),
         0
     );
 
@@ -187,7 +218,7 @@ fn enabling_body_and_anydoc_supplements_metadata_only_records() -> Result<()> {
 
     let output = run(project.path(), &["index"])?;
     assert!(stdout(&output).contains("indexed=2"));
-    let cache_dir = project.path().join(".data/cache/extracted");
+    let cache_dir = project.path().join(".bunbup/data/cache/extracted");
     let markdown = fs::read_dir(&cache_dir)?
         .filter_map(std::result::Result::ok)
         .find(|entry| entry.path().extension().is_some_and(|value| value == "md"))
@@ -217,6 +248,34 @@ fn enabling_body_and_anydoc_supplements_metadata_only_records() -> Result<()> {
     let output = run(project.path(), &["status", "--json"])?;
     assert!(stdout(&output).contains("\"chunks\": 0"));
     assert_eq!(fs::read_dir(cache_dir)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn project_root_fallback_honors_bunignore_and_internal_exclusions() -> Result<()> {
+    let project = tempfile::tempdir()?;
+    fs::create_dir_all(project.path().join("notes/private"))?;
+    fs::write(project.path().join("notes/visible.txt"), "visible document")?;
+    fs::write(
+        project.path().join("notes/private/secret.txt"),
+        "ignored secret",
+    )?;
+    fs::write(project.path().join("ignored.tmp"), "ignored temporary")?;
+    fs::write(project.path().join(".bunignore"), "*.tmp\nnotes/private/\n")?;
+
+    run(project.path(), &["init"])?;
+    let config = fs::read_to_string(project.path().join(".bunbup/config.toml"))?;
+    assert!(config.contains("data_dir = \".bunbup/data\""));
+    assert!(config.contains("roots = [\".\"]"));
+
+    let output = run(project.path(), &["index"])?;
+    assert!(stdout(&output).contains("discovered=1"));
+    let output = run(project.path(), &["status", "--json"])?;
+    assert!(stdout(&output).contains("\"files\": 1"));
+    let output = run(project.path(), &["search", "visible"])?;
+    assert!(stdout(&output).contains("visible.txt"));
+    let output = run(project.path(), &["search", "secret"])?;
+    assert!(stdout(&output).is_empty());
     Ok(())
 }
 
@@ -288,7 +347,7 @@ fn install_and_uninstall_in_explicit_directory() -> Result<()> {
 
     let output = Command::new(&executable).arg("--version").output()?;
     assert!(output.status.success());
-    assert!(stdout(&output).contains("bunbup 0.1.0"));
+    assert!(stdout(&output).contains("bunbup 0.2.0"));
 
     let output = Command::new(env!("CARGO_BIN_EXE_bunbup"))
         .args(["uninstall", "--dir", install_dir_string.as_ref()])

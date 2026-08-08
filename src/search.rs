@@ -60,6 +60,30 @@ pub async fn search(
     limit: usize,
     explain: bool,
 ) -> Result<Vec<SearchResult>> {
+    search_with_database(
+        context,
+        config,
+        query,
+        mode,
+        body_enabled,
+        limit,
+        explain,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn search_with_database(
+    context: &ProjectContext,
+    config: &Config,
+    query: &str,
+    mode: SearchMode,
+    body_enabled: bool,
+    limit: usize,
+    explain: bool,
+    database: Option<&Database>,
+) -> Result<Vec<SearchResult>> {
     let body_requested = mode == SearchMode::Grep || body_enabled;
     if body_requested && !config.index.body.enabled {
         bail!("body retrieval is unavailable; enable index.body and run `bunbup index`");
@@ -80,7 +104,10 @@ pub async fn search(
         bail!("body grep retrieval is disabled; enable search.grep.body");
     }
     let data_dir = context.data_dir(config);
-    let database = Database::open_active(&data_dir, config.storage.lock_timeout_secs).await?;
+    let database = match database {
+        Some(database) => database.clone(),
+        None => Database::open_active(&data_dir, config.storage.lock_timeout_secs).await?,
+    };
     let candidate_limit = limit.max(config.search.semantic_candidates);
     let mut accumulated = HashMap::<String, Accumulator>::new();
     let fts_query = {

@@ -96,6 +96,16 @@ pub struct FileSummary {
     pub last_seen_at_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, SurrealValue)]
+pub struct FileScanState {
+    pub file_id: String,
+    pub path: String,
+    pub size: u64,
+    pub modified_ns: u64,
+    #[serde(default)]
+    pub capabilities: CapabilityState,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
     pub file_id: String,
@@ -123,6 +133,7 @@ pub struct GrepResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusReport {
     pub generation: String,
+    pub storage_engine: String,
     pub files: usize,
     pub chunks: usize,
     pub identity_embeddings: usize,

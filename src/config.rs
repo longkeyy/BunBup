@@ -47,8 +47,17 @@ impl ProjectContext {
 
     pub fn default_config(&self) -> Config {
         let mut config = Config::default();
+        config.sources.roots = vec![self.default_source_root()];
         self.apply_runtime_overrides(&mut config);
         config
+    }
+
+    fn default_source_root(&self) -> PathBuf {
+        if self.root.join("raw").is_dir() {
+            PathBuf::from("raw")
+        } else {
+            PathBuf::from(".")
+        }
     }
 
     fn apply_runtime_overrides(&self, config: &mut Config) {
@@ -134,6 +143,9 @@ impl Config {
         }
         if self.storage.generation_retention == 0 {
             bail!("storage.generation_retention must be greater than zero");
+        }
+        if self.storage.write_batch_size == 0 {
+            bail!("storage.write_batch_size must be greater than zero");
         }
         if self.sources.max_file_size_mb == 0 {
             bail!("sources.max_file_size_mb must be greater than zero");
@@ -375,16 +387,49 @@ impl Default for WatchConfig {
 #[serde(default)]
 pub struct StorageConfig {
     pub data_dir: PathBuf,
+    pub engine: StorageEngine,
     pub generation_retention: usize,
     pub lock_timeout_secs: u64,
+    pub write_batch_size: usize,
 }
 
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
-            data_dir: PathBuf::from(".data"),
+            data_dir: PathBuf::from(".bunbup/data"),
+            engine: StorageEngine::RocksDb,
             generation_retention: 2,
             lock_timeout_secs: 30,
+            write_batch_size: 1_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageEngine {
+    #[default]
+    RocksDb,
+    SurrealKv,
+}
+
+impl StorageEngine {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RocksDb => "rocksdb",
+            Self::SurrealKv => "surrealkv",
+        }
+    }
+}
+
+impl FromStr for StorageEngine {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "rocksdb" | "rocks" => Ok(Self::RocksDb),
+            "surrealkv" | "surreal" => Ok(Self::SurrealKv),
+            _ => bail!("storage.engine must be rocksdb or surrealkv"),
         }
     }
 }
@@ -402,12 +447,14 @@ pub struct SourcesConfig {
 impl Default for SourcesConfig {
     fn default() -> Self {
         Self {
-            roots: vec![PathBuf::from("raw"), PathBuf::from("data/raw")],
+            roots: vec![PathBuf::from(".")],
             include_hidden: false,
             follow_symlinks: false,
             max_file_size_mb: 128,
             exclude: vec![
                 ".data".into(),
+                ".bunbup".into(),
+                ".bunignore".into(),
                 ".git".into(),
                 "target".into(),
                 "node_modules".into(),
@@ -559,6 +606,8 @@ pub struct ServicesConfig {
     pub mcp_enabled: bool,
     pub bind: String,
     pub port: u16,
+    pub token: String,
+    pub auto_port: bool,
 }
 
 impl Default for ServicesConfig {
@@ -567,7 +616,9 @@ impl Default for ServicesConfig {
             http_enabled: false,
             mcp_enabled: false,
             bind: "127.0.0.1".into(),
-            port: 19829,
+            port: 10604,
+            token: String::new(),
+            auto_port: true,
         }
     }
 }
@@ -590,6 +641,37 @@ mod tests {
         assert!(!config.extraction.ocr);
         assert_eq!(config.extraction.ocr_languages, ["chi_sim", "eng"]);
         assert!(!config.search.body_enabled);
+        assert_eq!(config.storage.engine, StorageEngine::RocksDb);
+        assert_eq!(config.storage.data_dir, PathBuf::from(".bunbup/data"));
+        assert_eq!(config.storage.write_batch_size, 1_000);
+        assert!(config.sources.exclude.contains(&".bunbup".to_string()));
+    }
+
+    #[test]
+    fn project_defaults_to_raw_when_present_and_root_otherwise() {
+        let project = tempfile::tempdir().unwrap();
+        let context = ProjectContext::new(project.path().to_path_buf(), None).unwrap();
+        assert_eq!(context.default_config().sources.roots, [PathBuf::from(".")]);
+
+        fs::create_dir(project.path().join("raw")).unwrap();
+        let context = ProjectContext::new(project.path().to_path_buf(), None).unwrap();
+        assert_eq!(
+            context.default_config().sources.roots,
+            [PathBuf::from("raw")]
+        );
+    }
+
+    #[test]
+    fn explicit_legacy_data_directory_is_preserved() {
+        let config: Config = toml::from_str(
+            r#"
+[storage]
+data_dir = ".data"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.storage.data_dir, PathBuf::from(".data"));
     }
 
     #[test]
@@ -602,6 +684,19 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("index.extraction_workers")
+        );
+    }
+
+    #[test]
+    fn storage_requires_a_nonzero_write_batch() {
+        let mut config = Config::default();
+        config.storage.write_batch_size = 0;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("storage.write_batch_size")
         );
     }
 
