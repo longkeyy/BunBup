@@ -26,7 +26,7 @@ bunbup --version
 sudo bunbup uninstall
 ```
 
-`install --force` 会替换目标位置的旧版本。若使用了自定义目录，卸载时传入相同目录，例如 `bunbup uninstall --dir "$HOME/.local/bin"`。安装和卸载只复制或删除程序自身，不会删除项目的 `.bunbup`、`.data` 或原始文件。
+`install --force` 会替换目标位置的旧版本。若使用了自定义目录，卸载时传入相同目录，例如 `bunbup uninstall --dir "$HOME/.local/bin"`。发布包中的 `lib/` 包含 Microsoft 官方 ONNX Runtime；安装时会在 Unix 上复制到与安装前缀对应的 `lib/bunbup`（默认 `/usr/local/lib/bunbup`），Windows 上复制到 `bunbup.exe` 同目录，卸载时一并清理。也可以用 `ORT_DYLIB_PATH` 显式指定其它兼容的 ONNX Runtime 动态库。安装和卸载不会删除项目的 `.bunbup`、`.data` 或原始文件。
 
 不安装也可以直接使用解压目录中的 `./bunbup`。下面用一个独立项目索引并查询指定资料目录：
 
@@ -319,4 +319,4 @@ scripts/build-release.sh aarch64-apple-darwin
 scripts/build-release.sh x86_64-unknown-linux-gnu
 ```
 
-首批发布矩阵只包含 macOS arm64 和 Linux x86_64。Linux 构建使用固定的 Rust 1.95 和 Debian 12 容器，默认串行编译以适配 8GB Docker 内存，产物最低要求 glibc 2.36。脚本仍可显式构建 Linux arm64 和 Windows x86_64 MSVC，Windows 目标机需要 Microsoft Visual C++ 2015-2022 Redistributable。产物和 `SHA256SUMS` 写入 `dist/`。当前 ONNX Runtime 已停止发布 Intel macOS 预编译库，因此 `x86_64-apple-darwin` 不在发布矩阵中。
+首批发布矩阵只包含 macOS arm64 和 Linux x86_64。Linux 构建使用固定的 Rust 1.95 和 Debian 12 容器，默认串行编译以适配 8GB Docker 内存，产物最低要求 glibc 2.36。发布脚本从 Microsoft 官方 release 获取 ONNX Runtime 1.28.0 动态库并放入压缩包的 `lib/`，避免第三方静态包抬高 Linux ABI 基线。脚本仍可显式构建 Linux arm64 和 Windows x86_64 MSVC，Windows 目标机需要 Microsoft Visual C++ 2015-2022 Redistributable。产物和 `SHA256SUMS` 写入 `dist/`。当前 ONNX Runtime 已停止发布 Intel macOS 预编译库，因此 `x86_64-apple-darwin` 不在发布矩阵中。

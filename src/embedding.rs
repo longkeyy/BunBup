@@ -37,6 +37,15 @@ impl FastEmbedProvider {
         if config.variant != "AllMiniLML6V2" && config.variant != "AllMiniLML6V2Q" {
             bail!("unsupported fastembed variant: {}", config.variant);
         }
+        let runtime_library = crate::runtime::resolve_onnx_runtime_library()?;
+        ort::init_from(&runtime_library)
+            .with_context(|| {
+                format!(
+                    "cannot load ONNX Runtime from {}",
+                    runtime_library.display()
+                )
+            })?
+            .commit();
         fs::create_dir_all(cache_dir)?;
         let variant = if config.variant == "AllMiniLML6V2Q" {
             EmbeddingModel::AllMiniLML6V2Q

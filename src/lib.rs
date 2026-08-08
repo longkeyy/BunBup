@@ -10,6 +10,7 @@ pub mod install;
 pub mod llm;
 pub mod model;
 pub mod progress;
+pub mod runtime;
 pub mod search;
 pub mod tags;
 pub mod text;
