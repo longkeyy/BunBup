@@ -50,7 +50,9 @@ build_linux_target() {
   local image="$LINUX_IMAGE_PREFIX-$architecture"
   local cargo_home="$ROOT_DIR/target/docker-cargo-home"
   local container_home="$ROOT_DIR/target/docker-home-$architecture"
-  local linux_target_dir="$ROOT_DIR/target/release-matrix-$architecture"
+  # Keep compiled artifacts isolated by libc baseline; Cargo fingerprints do not
+  # account for the build container's glibc version.
+  local linux_target_dir="$ROOT_DIR/target/release-matrix-debian12-$architecture"
   mkdir -p "$cargo_home" "$container_home" "$linux_target_dir" "$MATRIX_TARGET_DIR/$target/release"
   docker build --platform "$platform" \
     --build-arg RUST_VERSION=1.95 \
@@ -60,7 +62,7 @@ build_linux_target() {
     --user "$(id -u):$(id -g)" \
     --env HOME="/work/target/docker-home-$architecture" \
     --env CARGO_HOME=/work/target/docker-cargo-home \
-    --env CARGO_TARGET_DIR="/work/target/release-matrix-$architecture" \
+    --env CARGO_TARGET_DIR="/work/target/release-matrix-debian12-$architecture" \
     --env CARGO_BUILD_JOBS="${BUNBUP_BUILD_JOBS:-1}" \
     --env CMAKE_BUILD_PARALLEL_LEVEL="${BUNBUP_CMAKE_BUILD_JOBS:-4}" \
     --volume "$ROOT_DIR:/work" \

@@ -13,9 +13,11 @@ use tokio::task::{JoinError, JoinSet};
 use crate::config::{Config, ProjectContext};
 use crate::database::{Database, now_ms};
 use crate::embedding::{EmbeddingProvider, FastEmbedProvider};
-use crate::extractor::{ExtractedFile, extract_file};
+use crate::extractor::{ExtractedFile, extract_file, lightweight_metadata};
 use crate::llm::{TagInput, extract_tags, merge_tags, should_enrich};
-use crate::model::{ChunkRecord, EmbeddingRecord, FileRecord, FileSummary};
+use crate::model::{
+    CapabilityState, ChunkRecord, EmbeddingRecord, FileRecord, FileScanState, FileSummary,
+};
 use crate::progress::{CancellationToken, ProgressTracker};
 use crate::tags::{TagCandidate, candidates, rank_lexical, rank_with_embeddings};
 use crate::text::{TextChunk, chunks, sha256_text, tokenize_for_fts};
@@ -23,8 +25,10 @@ use crate::text::{TextChunk, chunks, sha256_text, tokenize_for_fts};
 #[derive(Debug, Default, Serialize)]
 pub struct IndexReport {
     pub generation: String,
+    pub storage_engine: String,
     pub extraction_workers: usize,
     pub queue_capacity: usize,
+    pub write_batch_size: usize,
     pub discovered: usize,
     pub indexed: usize,
     pub unchanged: usize,
@@ -81,6 +85,7 @@ pub async fn run_with_control(
     let mut report = IndexReport {
         extraction_workers: config.index.extraction_workers,
         queue_capacity: config.index.queue_capacity,
+        write_batch_size: config.storage.write_batch_size,
         discovered: discovery.paths.len(),
         cancelled: control.cancellation.is_cancelled(),
         ..Default::default()
@@ -89,27 +94,30 @@ pub async fn run_with_control(
         return Ok(report);
     }
 
-    let database =
-        Database::open_or_create_active(&data_dir, config.storage.lock_timeout_secs).await?;
+    let database = Database::open_or_create_active(
+        &data_dir,
+        config.storage.lock_timeout_secs,
+        config.storage.engine,
+    )
+    .await?;
     report.generation.clone_from(&database.generation);
+    report.storage_engine = database.engine.as_str().to_string();
     if let Some(progress) = &control.progress {
         progress.set_generation(&database.generation);
         progress.set_stage("inspect");
     }
-    let existing = database
-        .list_files()
+    let mut existing = database
+        .list_file_scan_states()
         .await?
         .into_iter()
         .map(|file| (file.path.clone(), file))
         .collect::<HashMap<_, _>>();
-    let pipeline_signature = pipeline_signature(config)?;
-    let mut seen = HashSet::new();
     let mut embedder = None;
     let pipeline = FilePipeline {
         database: &database,
         config,
         data_dir: &data_dir,
-        embedding_enabled: config.index.vector,
+        embedding_enabled: config.index.vector.identity || config.index.vector.body,
     };
     let worker_config = Arc::new(config.clone());
     let worker_data_dir = Arc::new(data_dir.clone());
@@ -120,48 +128,61 @@ pub async fn run_with_control(
         .saturating_add(config.index.queue_capacity)
         .max(1);
     let mut tasks = JoinSet::new();
+    let mut priority_jobs = Vec::new();
+    let mut backfill_jobs = Vec::new();
+    let mut unchanged_batch = Vec::with_capacity(config.storage.write_batch_size);
+    let scan_seen_at_ms = now_ms();
 
-    for (root, path) in discovery.paths {
+    for discovered in discovery.paths {
         if control.cancellation.is_cancelled() {
             report.cancelled = true;
             break;
         }
-        let absolute = path.canonicalize().unwrap_or(path.clone());
+        let DiscoveredFile {
+            root,
+            path: absolute,
+            size,
+            modified_ns,
+        } = discovered;
         let path_string = absolute.to_string_lossy().into_owned();
-        seen.insert(path_string.clone());
+        let previous = existing.remove(&path_string);
+        let targets = target_capabilities(config, &absolute)?;
+        let pipeline_signature = capability_signature(&targets)?;
         let inspection = inspect_file(
             root,
             absolute.clone(),
-            existing.get(&path_string),
+            size,
+            modified_ns,
+            previous.as_ref(),
             &pipeline_signature,
+            targets,
         );
-        let job = match inspection {
-            Ok(FileInspection::Unchanged {
-                file_id,
-                size,
-                modified_ns,
-                seen_at_ms,
-            }) => {
-                match database
-                    .mark_file_seen(&file_id, size, modified_ns, &pipeline_signature, seen_at_ms)
-                    .await
-                {
-                    Ok(()) => {
-                        report.unchanged += 1;
-                        if let Some(progress) = &control.progress {
-                            progress.unchanged();
-                        }
-                    }
-                    Err(error) => {
-                        record_failure(&mut report, &absolute, error);
-                        if let Some(progress) = &control.progress {
-                            progress.failed(false);
-                        }
-                    }
+        match inspection {
+            Ok(FileInspection::Unchanged { file_id }) => {
+                unchanged_batch.push(SeenFile {
+                    file_id,
+                    path: absolute,
+                });
+                if unchanged_batch.len() >= config.storage.write_batch_size {
+                    flush_seen_batch(
+                        &database,
+                        &mut unchanged_batch,
+                        scan_seen_at_ms,
+                        &mut report,
+                        control.progress.as_ref(),
+                    )
+                    .await;
                 }
                 continue;
             }
-            Ok(FileInspection::Changed(job)) => job,
+            Ok(FileInspection::Changed(job)) => {
+                if job.source_changed {
+                    priority_jobs.push(job);
+                } else {
+                    backfill_jobs.push(job);
+                }
+                continue;
+            }
             Err(error) => {
                 record_failure(&mut report, &absolute, error);
                 if let Some(progress) = &control.progress {
@@ -169,8 +190,31 @@ pub async fn run_with_control(
                 }
                 continue;
             }
-        };
+        }
+    }
 
+    flush_seen_batch(
+        &database,
+        &mut unchanged_batch,
+        scan_seen_at_ms,
+        &mut report,
+        control.progress.as_ref(),
+    )
+    .await;
+
+    hydrate_existing_files(
+        &database,
+        &mut priority_jobs,
+        &mut backfill_jobs,
+        config.storage.write_batch_size,
+    )
+    .await?;
+
+    for job in priority_jobs.into_iter().chain(backfill_jobs) {
+        if control.cancellation.is_cancelled() {
+            report.cancelled = true;
+            break;
+        }
         while tasks.len() >= max_in_flight {
             let Some(joined) = tasks.join_next().await else {
                 break;
@@ -198,7 +242,7 @@ pub async fn run_with_control(
                     if let Some(progress) = &task_progress {
                         progress.extraction_started(&display_path);
                     }
-                    prepare_file(job, &task_config, &task_data_dir)
+                    prepare_file(*job, &task_config, &task_data_dir)
                         .await
                         .map(Some)
                 }
@@ -236,26 +280,45 @@ pub async fn run_with_control(
         if let Some(progress) = &control.progress {
             progress.set_stage("finalize");
         }
-        for file in existing.values().filter(|file| !seen.contains(&file.path)) {
+        for file in existing.values() {
             database.remove_file(&file.file_id).await?;
             report.removed += 1;
             if let Some(progress) = &control.progress {
                 progress.removed();
             }
         }
+        cleanup_extracted_cache(&data_dir, &database).await?;
     }
 
     Ok(report)
 }
 
+async fn cleanup_extracted_cache(data_dir: &Path, database: &Database) -> Result<()> {
+    let referenced: HashSet<PathBuf> = database
+        .list_cache_paths()
+        .await?
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let cache_dir = data_dir.join("cache/extracted");
+    for entry in fs::read_dir(&cache_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_file() && !referenced.contains(&path) {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
 enum FileInspection {
-    Changed(FileJob),
-    Unchanged {
-        file_id: String,
-        size: u64,
-        modified_ns: u64,
-        seen_at_ms: u64,
-    },
+    Changed(Box<FileJob>),
+    Unchanged { file_id: String },
+}
+
+struct SeenFile {
+    file_id: String,
+    path: PathBuf,
 }
 
 struct FileJob {
@@ -265,6 +328,10 @@ struct FileJob {
     modified_ns: u64,
     seen_at_ms: u64,
     pipeline_signature: String,
+    targets: CapabilityState,
+    existing_file_id: Option<String>,
+    existing: Option<FileSummary>,
+    source_changed: bool,
 }
 
 struct PreparedFile {
@@ -274,6 +341,13 @@ struct PreparedFile {
     text_chunks: Vec<TextChunk>,
     chunk_records: Vec<ChunkRecord>,
     record: FileRecord,
+    targets: CapabilityState,
+    body_ready: bool,
+    chunks_pending: bool,
+    identity_vector_pending: bool,
+    body_vector_pending: bool,
+    enrichment_pending: bool,
+    existing_tags: Vec<String>,
 }
 
 struct PreparedTaskResult {
@@ -291,34 +365,101 @@ struct FilePipeline<'a> {
 fn inspect_file(
     root: PathBuf,
     path: PathBuf,
-    existing: Option<&FileSummary>,
+    size: u64,
+    modified_ns: u64,
+    existing: Option<&FileScanState>,
     pipeline_signature: &str,
+    targets: CapabilityState,
 ) -> Result<FileInspection> {
-    let metadata = fs::metadata(&path)?;
-    let size = metadata.len();
-    let modified_ns = metadata_modified_ns(&metadata);
     let seen_at_ms = now_ms();
-    if existing.is_some_and(|file| {
-        file.size == size
-            && file.modified_ns == modified_ns
-            && file.pipeline_signature == pipeline_signature
-    }) {
+    let source_changed =
+        existing.is_none_or(|file| file.size != size || file.modified_ns != modified_ns);
+    if existing.is_some_and(|file| !source_changed && file.capabilities == targets) {
         let file = existing.expect("existing file was checked");
         return Ok(FileInspection::Unchanged {
             file_id: file.file_id.clone(),
-            size,
-            modified_ns,
-            seen_at_ms,
         });
     }
-    Ok(FileInspection::Changed(FileJob {
+    Ok(FileInspection::Changed(Box::new(FileJob {
         root,
         path,
         size,
         modified_ns,
         seen_at_ms,
         pipeline_signature: pipeline_signature.to_string(),
-    }))
+        targets,
+        existing_file_id: existing.map(|file| file.file_id.clone()),
+        existing: None,
+        source_changed,
+    })))
+}
+
+async fn hydrate_existing_files(
+    database: &Database,
+    priority_jobs: &mut [Box<FileJob>],
+    backfill_jobs: &mut [Box<FileJob>],
+    batch_size: usize,
+) -> Result<()> {
+    let file_ids = priority_jobs
+        .iter()
+        .chain(backfill_jobs.iter())
+        .filter_map(|job| job.existing_file_id.clone())
+        .collect::<Vec<_>>();
+    let mut files = HashMap::with_capacity(file_ids.len());
+    for batch in file_ids.chunks(batch_size) {
+        for file in database.list_files_by_id(batch).await? {
+            files.insert(file.file_id.clone(), file);
+        }
+    }
+    for job in priority_jobs.iter_mut().chain(backfill_jobs.iter_mut()) {
+        let Some(file_id) = &job.existing_file_id else {
+            continue;
+        };
+        job.existing = Some(files.remove(file_id).with_context(|| {
+            format!(
+                "indexed file disappeared while hydrating scan state: {}",
+                job.path.display()
+            )
+        })?);
+    }
+    Ok(())
+}
+
+async fn flush_seen_batch(
+    database: &Database,
+    batch: &mut Vec<SeenFile>,
+    seen_at_ms: u64,
+    report: &mut IndexReport,
+    progress: Option<&ProgressTracker>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let file_ids = batch
+        .iter()
+        .map(|file| file.file_id.clone())
+        .collect::<Vec<_>>();
+    match database.mark_files_seen(&file_ids, seen_at_ms).await {
+        Ok(()) => {
+            report.unchanged += batch.len();
+            if let Some(progress) = progress {
+                progress.unchanged_by(batch.len());
+            }
+        }
+        Err(error) => {
+            let message = format!("{error:#}");
+            for file in batch.iter() {
+                report.failed += 1;
+                report
+                    .failures
+                    .push(format!("{}: {message}", file.path.display()));
+                if let Some(progress) = progress {
+                    progress.failed(false);
+                }
+            }
+        }
+    }
+    batch.clear();
 }
 
 async fn prepare_file(job: FileJob, config: &Config, data_dir: &Path) -> Result<PreparedFile> {
@@ -329,6 +470,10 @@ async fn prepare_file(job: FileJob, config: &Config, data_dir: &Path) -> Result<
         modified_ns,
         seen_at_ms,
         pipeline_signature,
+        targets,
+        existing_file_id: _,
+        existing,
+        source_changed,
     } = job;
 
     let relative = path.strip_prefix(&root).unwrap_or(&path);
@@ -352,19 +497,97 @@ async fn prepare_file(job: FileJob, config: &Config, data_dir: &Path) -> Result<
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let extracted = extract_file(&path, &config.extraction).await?;
+    let base_metadata = if !source_changed {
+        existing
+            .as_ref()
+            .map(|file| ExtractedFile {
+                content: String::new(),
+                mime_type: file.mime_type.clone(),
+                metadata: file.metadata.clone(),
+                metadata_text: file.metadata_text.clone(),
+                status: file.extraction_status.clone(),
+                cache_extension: String::new(),
+            })
+            .unwrap_or_else(|| lightweight_metadata(&path, size, modified_ns))
+    } else {
+        lightweight_metadata(&path, size, modified_ns)
+    };
+    let mut extracted = base_metadata;
+    let mut body_ready = false;
+    let mut reused_cache_path = None;
+    if config.index.body.enabled {
+        let reusable = !source_changed
+            && existing.as_ref().is_some_and(|file| {
+                file.capabilities.body == targets.body
+                    && !file.cache_path.is_empty()
+                    && Path::new(&file.cache_path).exists()
+            });
+        if reusable {
+            let file = existing
+                .as_ref()
+                .expect("reusable cache has an existing file");
+            extracted.content = fs::read_to_string(&file.cache_path)?;
+            reused_cache_path = Some(file.cache_path.clone());
+            body_ready = true;
+        } else {
+            match extract_file(
+                &path,
+                &config.extraction,
+                &config.index.body,
+                size,
+                modified_ns,
+            )
+            .await
+            {
+                Ok(body) => {
+                    extracted = body;
+                    body_ready = true;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "warning: body extraction unavailable for {}: {error:#}",
+                        path.display()
+                    );
+                    extracted.status = format!("body-error: {error:#}");
+                }
+            }
+        }
+    }
     let ExtractedFile {
         content,
         mime_type,
         metadata,
         metadata_text,
         status: extraction_status,
+        cache_extension,
     } = extracted;
-    let content_hash = sha256_text(&content);
-    let cache_path = data_dir
-        .join("cache/extracted")
-        .join(format!("{content_hash}.txt"));
-    let text_chunks = chunks(&content, &config.chunking);
+    let content_hash = if body_ready {
+        sha256_text(&content)
+    } else {
+        String::new()
+    };
+    let cache_path = if let Some(cache_path) = reused_cache_path {
+        cache_path
+    } else if body_ready {
+        let extension = if cache_extension.is_empty() {
+            "txt"
+        } else {
+            &cache_extension
+        };
+        data_dir
+            .join("cache/extracted")
+            .join(format!("{content_hash}.{extension}"))
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        String::new()
+    };
+    let text_chunks =
+        if body_ready && (!targets.body_fts.is_empty() || !targets.body_vector.is_empty()) {
+            chunks(&content, &config.chunking)
+        } else {
+            Vec::new()
+        };
     let candidates = candidates(
         &stem,
         relative,
@@ -387,7 +610,7 @@ async fn prepare_file(job: FileJob, config: &Config, data_dir: &Path) -> Result<
                 file_id: file_id.clone(),
                 ordinal,
                 text: chunk.text.clone(),
-                fts_text: if config.index.fulltext {
+                fts_text: if !targets.body_fts.is_empty() {
                     tokenize_for_fts(&chunk.text)
                 } else {
                     String::new()
@@ -399,26 +622,62 @@ async fn prepare_file(job: FileJob, config: &Config, data_dir: &Path) -> Result<
         })
         .collect();
 
+    let previous = existing
+        .as_ref()
+        .map(|file| &file.capabilities)
+        .cloned()
+        .unwrap_or_default();
+    let body_changed = source_changed || previous.body != targets.body;
+    let chunks_pending = body_changed
+        || previous.body_fts != targets.body_fts
+        || previous.body_vector != targets.body_vector;
+    let identity_vector_pending =
+        source_changed || previous.identity_vector != targets.identity_vector;
+    let body_vector_pending = body_changed || previous.body_vector != targets.body_vector;
+    let enrichment_pending = source_changed || previous.enrichment != targets.enrichment;
+    let mut capabilities = targets.clone();
+    if identity_vector_pending && !targets.identity_vector.is_empty() {
+        capabilities.identity_vector.clear();
+    }
+    if body_vector_pending && !targets.body_vector.is_empty() {
+        capabilities.body_vector.clear();
+    }
+    if !body_ready {
+        capabilities.body.clear();
+        capabilities.body_fts.clear();
+    }
     let record = FileRecord {
         file_id,
         root: root_string,
         path: path.to_string_lossy().into_owned(),
         relative_path: relative_string,
         name: file_name.clone(),
-        name_fts: tokenize_for_fts(&file_name),
+        name_fts: if targets.name_fts.is_empty() {
+            String::new()
+        } else {
+            tokenize_for_fts(&file_name)
+        },
         stem,
         extension,
         dir_path: dir_path.clone(),
-        dir_fts: tokenize_for_fts(&dir_path),
+        dir_fts: if targets.directory_fts.is_empty() {
+            String::new()
+        } else {
+            tokenize_for_fts(&dir_path)
+        },
         mime_type,
         size,
         modified_ns,
         content_hash,
         pipeline_signature,
-        cache_path: cache_path.to_string_lossy().into_owned(),
+        cache_path,
         metadata,
         metadata_text: metadata_text.clone(),
-        metadata_fts: tokenize_for_fts(&metadata_text),
+        metadata_fts: if targets.metadata_fts.is_empty() {
+            String::new()
+        } else {
+            tokenize_for_fts(&metadata_text)
+        },
         identity_text,
         tags: Vec::new(),
         chunk_count: chunk_records.len(),
@@ -427,6 +686,7 @@ async fn prepare_file(job: FileJob, config: &Config, data_dir: &Path) -> Result<
         extraction_status,
         embedding_status: String::new(),
         enrichment_status: config.enrichment.mode.clone(),
+        capabilities,
     };
 
     let final_metadata = fs::metadata(&path)?;
@@ -441,6 +701,13 @@ async fn prepare_file(job: FileJob, config: &Config, data_dir: &Path) -> Result<
         text_chunks,
         chunk_records,
         record,
+        targets,
+        body_ready,
+        chunks_pending,
+        identity_vector_pending,
+        body_vector_pending,
+        enrichment_pending,
+        existing_tags: existing.map(|file| file.tags).unwrap_or_default(),
     })
 }
 
@@ -504,33 +771,50 @@ async fn index_prepared_file(
     progress: Option<&ProgressTracker>,
 ) -> Result<()> {
     let config = pipeline.config;
-    fs::write(&prepared.record.cache_path, &prepared.content)?;
+    if prepared.body_ready && !prepared.record.cache_path.is_empty() {
+        fs::write(&prepared.record.cache_path, &prepared.content)?;
+    }
     let mut identity_embedding = None;
     let mut chunk_embeddings = Vec::new();
-    let mut tags;
-    let embedding_status;
-    if pipeline.embedding_enabled
-        && let Some(progress) = progress
-    {
+    let identity_build =
+        prepared.identity_vector_pending && !prepared.targets.identity_vector.is_empty();
+    let body_vector_build = prepared.body_vector_pending
+        && !prepared.targets.body_vector.is_empty()
+        && prepared.body_ready;
+    let semantic_tagging = prepared.enrichment_pending
+        && config.enrichment.mode == "embedding"
+        && pipeline.embedding_enabled;
+    let needs_provider = identity_build || body_vector_build || semantic_tagging;
+    if needs_provider && let Some(progress) = progress {
         progress.embedding(&prepared.path, prepared.text_chunks.len());
     }
-    if pipeline.embedding_enabled && embedder.is_none() {
+    if needs_provider && embedder.is_none() {
         *embedder = Some(FastEmbedProvider::load(
             &config.embedding,
             &pipeline.data_dir.join("models/fastembed"),
             true,
         )?);
     }
-    if let Some(provider) = embedder.as_mut() {
-        let semantic_tagging = config.enrichment.mode == "embedding";
+    let mut tags = prepared.existing_tags.clone();
+    let embedding_status = if needs_provider {
+        let provider = embedder.as_mut().expect("provider loaded when required");
+        let vector_chunks: &[TextChunk] = if config.index.vector.body && prepared.body_ready {
+            if body_vector_build {
+                &prepared.text_chunks
+            } else {
+                &[]
+            }
+        } else {
+            &[]
+        };
         let candidate_count = if semantic_tagging {
             prepared.candidates.len()
         } else {
             0
         };
-        let mut inputs = Vec::with_capacity(1 + prepared.text_chunks.len() + candidate_count);
+        let mut inputs = Vec::with_capacity(1 + vector_chunks.len() + candidate_count);
         inputs.push(prepared.record.identity_text.clone());
-        inputs.extend(prepared.text_chunks.iter().map(|chunk| chunk.text.clone()));
+        inputs.extend(vector_chunks.iter().map(|chunk| chunk.text.clone()));
         if semantic_tagging {
             inputs.extend(
                 prepared
@@ -540,36 +824,34 @@ async fn index_prepared_file(
             );
         }
         let vectors = provider.embed(inputs)?;
-        let chunk_end = 1 + prepared.text_chunks.len();
+        let chunk_end = 1 + vector_chunks.len();
         let document_vectors = &vectors[..chunk_end];
         let candidate_vectors = &vectors[chunk_end..];
-        tags = if semantic_tagging {
-            rank_with_embeddings(
+        if semantic_tagging {
+            tags = rank_with_embeddings(
                 &prepared.candidates,
                 candidate_vectors,
                 document_vectors,
                 provider.dimension(),
                 config.enrichment.max_tags,
                 config.enrichment.mmr_lambda,
-            )
-        } else {
-            rank_lexical(&prepared.candidates, config.enrichment.max_tags)
-        };
-        identity_embedding = Some(EmbeddingRecord {
-            embedding_id: prepared.record.file_id.clone(),
-            file_id: prepared.record.file_id.clone(),
-            chunk_id: None,
-            text: prepared.record.identity_text.clone(),
-            line_start: None,
-            line_end: None,
-            model: provider.model_name().to_string(),
-            vector: vectors[0].clone(),
-        });
-        for (ordinal, (chunk, vector)) in prepared
-            .text_chunks
-            .iter()
-            .zip(&vectors[1..chunk_end])
-            .enumerate()
+            );
+        }
+        if identity_build {
+            identity_embedding = Some(EmbeddingRecord {
+                embedding_id: prepared.record.file_id.clone(),
+                file_id: prepared.record.file_id.clone(),
+                chunk_id: None,
+                text: prepared.record.identity_text.clone(),
+                line_start: None,
+                line_end: None,
+                model: provider.model_name().to_string(),
+                vector: vectors[0].clone(),
+            });
+            prepared.record.capabilities.identity_vector = prepared.targets.identity_vector.clone();
+        }
+        for (ordinal, (chunk, vector)) in
+            vector_chunks.iter().zip(&vectors[1..chunk_end]).enumerate()
         {
             let chunk_id = sha256_text(&format!(
                 "{}:{ordinal}:{}",
@@ -586,14 +868,23 @@ async fn index_prepared_file(
                 vector: vector.clone(),
             });
         }
-        embedding_status = "ok".to_string();
+        if body_vector_build {
+            prepared.record.capabilities.body_vector = prepared.targets.body_vector.clone();
+        }
+        "ok".to_string()
     } else {
-        tags = rank_lexical(&prepared.candidates, config.enrichment.max_tags);
-        embedding_status = "disabled".to_string();
-    }
+        if prepared.enrichment_pending {
+            tags = rank_lexical(&prepared.candidates, config.enrichment.max_tags);
+        }
+        if pipeline.embedding_enabled {
+            "unchanged".to_string()
+        } else {
+            "disabled".to_string()
+        }
+    };
 
     let mut enrichment_status = config.enrichment.mode.clone();
-    if should_enrich(&config.enrichment, tags.len()) {
+    if prepared.enrichment_pending && should_enrich(&config.enrichment, tags.len()) {
         let request = TagInput {
             name: &prepared.record.name,
             relative_path: &prepared.record.relative_path,
@@ -632,15 +923,24 @@ async fn index_prepared_file(
         progress.database(&prepared.path);
     }
     pipeline.database.upsert_file(&prepared.record).await?;
-    pipeline
-        .database
-        .replace_file_children(
-            &prepared.record.file_id,
-            &prepared.chunk_records,
-            identity_embedding.as_ref(),
-            &chunk_embeddings,
-        )
-        .await?;
+    if prepared.chunks_pending {
+        pipeline
+            .database
+            .replace_chunks(&prepared.record.file_id, &prepared.chunk_records)
+            .await?;
+    }
+    if prepared.identity_vector_pending {
+        pipeline
+            .database
+            .replace_identity_embedding(&prepared.record.file_id, identity_embedding.as_ref())
+            .await?;
+    }
+    if prepared.body_vector_pending {
+        pipeline
+            .database
+            .replace_chunk_embeddings(&prepared.record.file_id, &chunk_embeddings)
+            .await?;
+    }
     Ok(())
 }
 
@@ -651,24 +951,74 @@ fn record_failure(report: &mut IndexReport, path: &Path, error: anyhow::Error) {
         .push(format!("{}: {error:#}", path.display()));
 }
 
-fn pipeline_signature(config: &Config) -> Result<String> {
-    #[derive(Serialize)]
-    struct IndexSignature {
-        fulltext: bool,
-        vector: bool,
-    }
-    let index = IndexSignature {
-        fulltext: config.index.fulltext,
-        vector: config.index.vector,
+fn target_capabilities(config: &Config, path: &Path) -> Result<CapabilityState> {
+    let body = if config.index.body.enabled {
+        signature(&(
+            "body-v2",
+            &config.index.body,
+            config.extraction.ocr,
+            &config.extraction.ocr_languages,
+            config.extraction.timeout_secs,
+            path.extension()
+                .map(|value| value.to_string_lossy().to_lowercase()),
+        ))?
+    } else {
+        String::new()
     };
-    let serialized = serde_json::to_string(&(
-        index,
-        &config.extraction,
-        &config.chunking,
-        &config.embedding,
-        &config.enrichment,
-    ))?;
-    Ok(sha256_text(&serialized))
+    let body_chunks =
+        if config.index.body.enabled && (config.index.fulltext.body || config.index.vector.body) {
+            signature(&("body-chunks-v1", &body, &config.chunking))?
+        } else {
+            String::new()
+        };
+    Ok(CapabilityState {
+        metadata: "metadata-filesystem-v1".into(),
+        name_fts: if config.index.fulltext.name {
+            "name-fts-v1".into()
+        } else {
+            String::new()
+        },
+        directory_fts: if config.index.fulltext.directory {
+            "directory-fts-v1".into()
+        } else {
+            String::new()
+        },
+        metadata_fts: if config.index.fulltext.metadata {
+            "metadata-fts-v1".into()
+        } else {
+            String::new()
+        },
+        body: body.clone(),
+        body_fts: if config.index.body.enabled && config.index.fulltext.body {
+            body_chunks.clone()
+        } else {
+            String::new()
+        },
+        identity_vector: config
+            .index
+            .vector
+            .identity
+            .then(|| signature(&("identity-vector-v1", &config.embedding)))
+            .transpose()?
+            .unwrap_or_default(),
+        body_vector: (config.index.body.enabled && config.index.vector.body)
+            .then(|| signature(&("body-vector-v1", &body_chunks, &config.embedding)))
+            .transpose()?
+            .unwrap_or_default(),
+        enrichment: signature(&(
+            "enrichment-v1",
+            &config.enrichment,
+            config.index.body.enabled.then_some(&body),
+        ))?,
+    })
+}
+
+fn capability_signature(capabilities: &CapabilityState) -> Result<String> {
+    signature(capabilities)
+}
+
+fn signature(value: &impl Serialize) -> Result<String> {
+    Ok(sha256_text(&serde_json::to_string(value)?))
 }
 
 fn metadata_modified_ns(metadata: &fs::Metadata) -> u64 {
@@ -681,8 +1031,15 @@ fn metadata_modified_ns(metadata: &fs::Metadata) -> u64 {
 }
 
 struct Discovery {
-    paths: Vec<(PathBuf, PathBuf)>,
+    paths: Vec<DiscoveredFile>,
     errors: Vec<String>,
+}
+
+struct DiscoveredFile {
+    root: PathBuf,
+    path: PathBuf,
+    size: u64,
+    modified_ns: u64,
 }
 
 fn discover(
@@ -734,16 +1091,21 @@ fn discover(
             if metadata.len() > max_size {
                 continue;
             }
-            let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-            if seen.insert(canonical.clone()) {
-                output.push((root.clone(), canonical));
+            let path = path.to_path_buf();
+            if seen.insert(path.clone()) {
+                output.push(DiscoveredFile {
+                    root: root.clone(),
+                    path,
+                    size: metadata.len(),
+                    modified_ns: metadata_modified_ns(&metadata),
+                });
                 if let Some(progress) = &control.progress {
                     progress.discovered();
                 }
             }
         }
     }
-    output.sort_by(|left, right| left.1.cmp(&right.1));
+    output.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(Discovery {
         paths: output,
         errors,
@@ -777,10 +1139,83 @@ mod tests {
     #[test]
     fn concurrency_settings_do_not_change_pipeline_signature() -> Result<()> {
         let mut config = Config::default();
-        let original = pipeline_signature(&config)?;
+        let original = target_capabilities(&config, Path::new("report.docx"))?;
         config.index.extraction_workers += 3;
         config.index.queue_capacity += 7;
-        assert_eq!(pipeline_signature(&config)?, original);
+        assert_eq!(
+            target_capabilities(&config, Path::new("report.docx"))?,
+            original
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn body_engine_changes_only_body_dependent_capabilities() -> Result<()> {
+        let mut config = Config::default();
+        config.index.body.enabled = true;
+        let before = target_capabilities(&config, Path::new("report.docx"))?;
+        config.index.body.engine = crate::config::BodyEngine::Anydoc;
+        let after = target_capabilities(&config, Path::new("report.docx"))?;
+        assert_ne!(before.body, after.body);
+        assert_eq!(before.name_fts, after.name_fts);
+        assert_eq!(before.identity_vector, after.identity_vector);
+        Ok(())
+    }
+
+    #[test]
+    fn body_settings_are_ignored_until_body_indexing_is_enabled() -> Result<()> {
+        let mut config = Config::default();
+        let metadata_only = target_capabilities(&config, Path::new("report.pdf"))?;
+        config.extraction.ocr = true;
+        config.extraction.ocr_languages = vec!["deu".into()];
+        config.chunking.max_chars += 100;
+        assert_eq!(
+            target_capabilities(&config, Path::new("report.pdf"))?,
+            metadata_only
+        );
+
+        config.index.body.enabled = true;
+        assert_ne!(
+            target_capabilities(&config, Path::new("report.pdf"))?,
+            metadata_only
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn newly_enabled_vector_lane_is_scheduled_as_backfill() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("report.txt");
+        fs::write(&path, "identity only")?;
+        let metadata = fs::metadata(&path)?;
+        let config = Config::default();
+        let existing = FileScanState {
+            file_id: "file-1".into(),
+            path: path.to_string_lossy().into_owned(),
+            size: metadata.len(),
+            modified_ns: metadata_modified_ns(&metadata),
+            capabilities: target_capabilities(&config, &path)?,
+        };
+
+        let mut vector_config = config;
+        vector_config.index.vector.identity = true;
+        let targets = target_capabilities(&vector_config, &path)?;
+        let signature = capability_signature(&targets)?;
+        let inspection = inspect_file(
+            temporary.path().to_path_buf(),
+            path,
+            metadata.len(),
+            metadata_modified_ns(&metadata),
+            Some(&existing),
+            &signature,
+            targets,
+        )?;
+
+        let FileInspection::Changed(job) = inspection else {
+            panic!("new vector lane must schedule backfill");
+        };
+        assert!(!job.source_changed);
+        assert!(!job.targets.identity_vector.is_empty());
         Ok(())
     }
 }

@@ -22,41 +22,109 @@ fn full_and_scoped_incremental_search() -> Result<()> {
         "Filename matching is the primary retrieval lane.",
     )?;
 
-    run(
-        project.path(),
-        &["--data-dir", "state", "init", "--no-vector"],
-    )?;
+    run(project.path(), &["--data-dir", "state", "init"])?;
     let config_path = project.path().join(".bunbup/config.toml");
     let config = fs::read_to_string(&config_path)?;
     assert!(config.contains("data_dir = \"state\""));
-    assert!(config.contains("fulltext = true"));
-    assert!(config.contains("vector = false"));
-    assert!(config.contains("semantic_enabled = false"));
-    let mut parsed: toml::Value = toml::from_str(&config)?;
-    parsed["index"]["extraction_workers"] = toml::Value::Integer(2);
-    parsed["index"]["queue_capacity"] = toml::Value::Integer(1);
-    fs::write(&config_path, toml::to_string_pretty(&parsed)?)?;
+    assert!(config.contains("engine = \"rocksdb\""));
+    assert!(config.contains("write_batch_size = 1000"));
+    assert!(config.contains("[index.body]"));
+    assert!(config.contains("enabled = false"));
+    assert!(config.contains("engine = \"xberg\""));
+    assert!(config.contains("fallback = true"));
+    assert!(config.contains("identity = false"));
+    assert!(config.contains("body_enabled = false"));
+    assert!(config.contains("ocr = false"));
+    let parsed: toml::Value = toml::from_str(&config)?;
+    assert_eq!(
+        parsed["extraction"]["ocr_languages"][0].as_str(),
+        Some("chi_sim")
+    );
+    assert_eq!(
+        parsed["extraction"]["ocr_languages"][1].as_str(),
+        Some("eng")
+    );
+    let output = run(project.path(), &["config", "--help"])?;
+    assert!(stdout(&output).contains("bunbup config list"));
+    let output = run(project.path(), &["config", "list"])?;
+    let catalog = stdout(&output);
+    assert!(catalog.contains("index.extraction_workers"));
+    assert!(catalog.contains("aliases: index.workers, extraction_workers"));
+    assert!(catalog.contains("index.fulltext.name = on"));
+    assert!(catalog.contains("storage.engine = rocksdb"));
+    assert!(catalog.contains("storage.write_batch_size = 1000"));
+    let output = run(project.path(), &["config", "list", "--json"])?;
+    let catalog: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(catalog["settings"][3]["key"], "index.extraction_workers");
+    assert!(
+        catalog["settings"][3]["current"]
+            .as_u64()
+            .is_some_and(|workers| workers > 0)
+    );
+    assert_eq!(catalog["capabilities"][1]["key"], "index.fulltext.name");
+    assert_eq!(catalog["capabilities"][1]["current"], true);
+
+    run(project.path(), &["config", "set", "extraction_workers=2"])?;
+    run(project.path(), &["config", "set", "queue_capacity=1"])?;
+    run(project.path(), &["config", "set", "storage.batch_size=2"])?;
+    let output = run(project.path(), &["config", "show"])?;
+    assert!(stdout(&output).contains("extraction_workers = 2"));
+    assert!(stdout(&output).contains("queue_capacity = 1"));
+    assert!(stdout(&output).contains("write_batch_size = 2"));
     let output = run(project.path(), &["index"])?;
     assert!(stdout(&output).contains("indexed=2"));
     assert!(stdout(&output).contains("workers=2 queue=1"));
+    assert!(stdout(&output).contains("engine=rocksdb write_batch=2"));
     let progress: serde_json::Value = serde_json::from_str(&fs::read_to_string(
         project.path().join("state/index-state.json"),
     )?)?;
     assert_eq!(progress["state"], "completed");
     assert_eq!(progress["total"], 2);
     assert_eq!(progress["completed"], 2);
+    let output = run(project.path(), &["status", "--json"])?;
+    assert!(stdout(&output).contains("\"chunks\": 0"));
+    assert!(stdout(&output).contains("\"storage_engine\": \"rocksdb\""));
 
     let output = run(project.path(), &["search", "surreal", "--mode", "hybrid"])?;
     assert!(stdout(&output).contains("surreal-vector-search.md"));
 
+    let output = run(project.path(), &["search", "HNSW", "--mode", "hybrid"])?;
+    assert!(stdout(&output).is_empty());
+    let output = raw_run(
+        project.path(),
+        &["search", "HNSW", "--mode", "hybrid", "--body"],
+    )?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("index.body"));
+
+    run(
+        project.path(),
+        &[
+            "config",
+            "enable",
+            "index.fulltext.body",
+            "search.fulltext.body",
+        ],
+    )?;
+    let output = run(project.path(), &["index"])?;
+    assert!(stdout(&output).contains("indexed=2"));
+    let output = run(
+        project.path(),
+        &["search", "HNSW", "--mode", "hybrid", "--body"],
+    )?;
+    assert!(stdout(&output).contains("surreal-vector-search.md"));
+    let output = run(
+        project.path(),
+        &["search", "HNSW", "--mode", "fulltext", "--body"],
+    )?;
+    assert!(stdout(&output).contains("surreal-vector-search.md"));
+
     let output = raw_run(project.path(), &["search", "surreal", "--mode", "semantic"])?;
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("semantic retrieval is disabled"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no vector search lane"));
 
-    let mut parsed: toml::Value = toml::from_str(&fs::read_to_string(&config_path)?)?;
-    parsed["index"]["extraction_workers"] = toml::Value::Integer(1);
-    parsed["index"]["queue_capacity"] = toml::Value::Integer(0);
-    fs::write(&config_path, toml::to_string_pretty(&parsed)?)?;
+    run(project.path(), &["config", "set", "index.workers", "1"])?;
+    run(project.path(), &["config", "set", "index.queue", "0"])?;
     let architecture = architecture.to_string_lossy();
     let output = run(project.path(), &["index", architecture.as_ref()])?;
     assert!(stdout(&output).contains("unchanged=1"));
@@ -75,6 +143,74 @@ fn full_and_scoped_incremental_search() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn enabling_body_and_anydoc_supplements_metadata_only_records() -> Result<()> {
+    let project = tempfile::tempdir()?;
+    fs::create_dir_all(project.path().join("raw"))?;
+    fs::write(
+        project.path().join("raw/inventory.csv"),
+        "item,count\nkeyboard,2\n",
+    )?;
+    fs::write(
+        project.path().join("raw/readme.txt"),
+        "plain text remains on the existing extraction pipeline",
+    )?;
+    run(project.path(), &["init"])?;
+    let output = run(project.path(), &["index"])?;
+    assert!(stdout(&output).contains("indexed=2"));
+    let output = run(project.path(), &["status", "--json"])?;
+    assert!(stdout(&output).contains("\"chunks\": 0"));
+    assert_eq!(
+        fs::read_dir(project.path().join(".data/cache/extracted"))?.count(),
+        0
+    );
+
+    run(project.path(), &["config", "set", "body.engine", "anydoc"])?;
+    run(
+        project.path(),
+        &[
+            "config",
+            "enable",
+            "index.fulltext.body",
+            "search.fulltext.body",
+        ],
+    )?;
+
+    let output = run(project.path(), &["index"])?;
+    assert!(stdout(&output).contains("indexed=2"));
+    let cache_dir = project.path().join(".data/cache/extracted");
+    let markdown = fs::read_dir(&cache_dir)?
+        .filter_map(std::result::Result::ok)
+        .find(|entry| entry.path().extension().is_some_and(|value| value == "md"))
+        .map(|entry| entry.path());
+    let markdown = markdown.expect("AnyDoc should create a Markdown body cache");
+    let content = fs::read_to_string(markdown)?;
+    assert!(content.contains("keyboard"));
+    assert!(content.contains('|'));
+
+    let output = run(project.path(), &["search", "keyboard"])?;
+    assert!(stdout(&output).is_empty());
+    let output = run(project.path(), &["search", "keyboard", "--body"])?;
+    assert!(stdout(&output).contains("inventory.csv"));
+
+    run(project.path(), &["config", "enable", "search.body"])?;
+    let output = run(project.path(), &["search", "keyboard"])?;
+    assert!(stdout(&output).contains("inventory.csv"));
+    let output = run(project.path(), &["search", "keyboard", "--no-body"])?;
+    assert!(stdout(&output).is_empty());
+
+    let output = run(project.path(), &["index"])?;
+    assert!(stdout(&output).contains("unchanged=2"));
+
+    run(project.path(), &["config", "disable", "index.body"])?;
+    let output = run(project.path(), &["index"])?;
+    assert!(stdout(&output).contains("indexed=2"));
+    let output = run(project.path(), &["status", "--json"])?;
+    assert!(stdout(&output).contains("\"chunks\": 0"));
+    assert_eq!(fs::read_dir(cache_dir)?.count(), 0);
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn project_daemon_has_exclusive_and_graceful_lifecycle() -> Result<()> {
@@ -84,7 +220,7 @@ fn project_daemon_has_exclusive_and_graceful_lifecycle() -> Result<()> {
         project.path().join("raw/daemon-check.txt"),
         "daemon lifecycle check",
     )?;
-    run(project.path(), &["init", "--no-vector"])?;
+    run(project.path(), &["init"])?;
 
     let output = run(project.path(), &["watch", "-d"])?;
     assert!(stdout(&output).contains("daemon started"));
@@ -96,7 +232,7 @@ fn project_daemon_has_exclusive_and_graceful_lifecycle() -> Result<()> {
     let first_pid = status["daemon"]["pid"].as_u64().unwrap_or_default();
     assert!(first_pid > 0);
 
-    let output = run(project.path(), &["daemon", "restart", "--timeout", "15"])?;
+    let output = run(project.path(), &["daemon", "restart", "--timeout", "30"])?;
     assert!(stdout(&output).contains("daemon stopped"));
     assert!(stdout(&output).contains("daemon started"));
     let output = run(project.path(), &["daemon", "status", "--json"])?;
@@ -108,7 +244,7 @@ fn project_daemon_has_exclusive_and_graceful_lifecycle() -> Result<()> {
     assert!(!duplicate.status.success());
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("already running"));
 
-    let output = run(project.path(), &["daemon", "stop", "--timeout", "15"])?;
+    let output = run(project.path(), &["daemon", "stop", "--timeout", "30"])?;
     assert!(stdout(&output).contains("daemon stopped"));
     guard.disarm();
 

@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -134,6 +135,9 @@ impl Config {
         if self.storage.generation_retention == 0 {
             bail!("storage.generation_retention must be greater than zero");
         }
+        if self.storage.write_batch_size == 0 {
+            bail!("storage.write_batch_size must be greater than zero");
+        }
         if self.sources.max_file_size_mb == 0 {
             bail!("sources.max_file_size_mb must be greater than zero");
         }
@@ -151,6 +155,24 @@ impl Config {
         }
         if self.index.extraction_workers == 0 {
             bail!("index.extraction_workers must be greater than zero");
+        }
+        if (self.index.fulltext.body || self.index.vector.body) && !self.index.body.enabled {
+            bail!("body full-text/vector indexing requires index.body.enabled = true");
+        }
+        if self.search.fulltext.name && !self.index.fulltext.name
+            || self.search.fulltext.directory && !self.index.fulltext.directory
+            || self.search.fulltext.metadata && !self.index.fulltext.metadata
+            || self.search.fulltext.body && !self.index.fulltext.body
+        {
+            bail!("full-text search lanes require their matching index.fulltext lanes");
+        }
+        if self.search.vector.identity && !self.index.vector.identity
+            || self.search.vector.body && !self.index.vector.body
+        {
+            bail!("vector search lanes require their matching index.vector lanes");
+        }
+        if (self.search.body_enabled || self.search.grep_body) && !self.index.body.enabled {
+            bail!("body retrieval requires index.body.enabled = true");
         }
         if !matches!(self.enrichment.mode.as_str(), "embedding" | "lexical") {
             bail!("enrichment.mode must be embedding or lexical");
@@ -205,6 +227,17 @@ impl Config {
         fs::write(path, toml::to_string_pretty(self)?)?;
         Ok(())
     }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let parent = path
+            .parent()
+            .with_context(|| format!("configuration path has no parent: {}", path.display()))?;
+        fs::create_dir_all(parent)?;
+        let temporary = parent.join("config.toml.tmp");
+        fs::write(&temporary, toml::to_string_pretty(self)?)?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,8 +249,9 @@ pub struct WatchConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IndexConfig {
-    pub fulltext: bool,
-    pub vector: bool,
+    pub fulltext: FulltextLanes,
+    pub vector: VectorLanes,
+    pub body: BodyIndexConfig,
     pub extraction_workers: usize,
     pub queue_capacity: usize,
 }
@@ -225,10 +259,76 @@ pub struct IndexConfig {
 impl Default for IndexConfig {
     fn default() -> Self {
         Self {
-            fulltext: true,
-            vector: true,
+            fulltext: FulltextLanes::default(),
+            vector: VectorLanes::default(),
+            body: BodyIndexConfig::default(),
             extraction_workers: default_extraction_workers(),
             queue_capacity: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FulltextLanes {
+    pub name: bool,
+    pub directory: bool,
+    pub metadata: bool,
+    pub body: bool,
+}
+
+impl Default for FulltextLanes {
+    fn default() -> Self {
+        Self {
+            name: true,
+            directory: true,
+            metadata: true,
+            body: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct VectorLanes {
+    pub identity: bool,
+    pub body: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BodyIndexConfig {
+    pub enabled: bool,
+    pub engine: BodyEngine,
+    pub fallback: bool,
+}
+
+impl Default for BodyIndexConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            engine: BodyEngine::Xberg,
+            fallback: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BodyEngine {
+    #[default]
+    Xberg,
+    Anydoc,
+}
+
+impl FromStr for BodyEngine {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "xberg" => Ok(Self::Xberg),
+            "anydoc" => Ok(Self::Anydoc),
+            _ => bail!("body.engine must be xberg or anydoc"),
         }
     }
 }
@@ -249,16 +349,49 @@ impl Default for WatchConfig {
 #[serde(default)]
 pub struct StorageConfig {
     pub data_dir: PathBuf,
+    pub engine: StorageEngine,
     pub generation_retention: usize,
     pub lock_timeout_secs: u64,
+    pub write_batch_size: usize,
 }
 
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             data_dir: PathBuf::from(".data"),
+            engine: StorageEngine::RocksDb,
             generation_retention: 2,
             lock_timeout_secs: 30,
+            write_batch_size: 1_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageEngine {
+    #[default]
+    RocksDb,
+    SurrealKv,
+}
+
+impl StorageEngine {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RocksDb => "rocksdb",
+            Self::SurrealKv => "surrealkv",
+        }
+    }
+}
+
+impl FromStr for StorageEngine {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "rocksdb" | "rocks" => Ok(Self::RocksDb),
+            "surrealkv" | "surreal" => Ok(Self::SurrealKv),
+            _ => bail!("storage.engine must be rocksdb or surrealkv"),
         }
     }
 }
@@ -303,8 +436,8 @@ pub struct ExtractionSettings {
 impl Default for ExtractionSettings {
     fn default() -> Self {
         Self {
-            ocr: true,
-            ocr_languages: vec!["eng".into()],
+            ocr: false,
+            ocr_languages: vec!["chi_sim".into(), "eng".into()],
             timeout_secs: 120,
             audio: false,
             video: false,
@@ -389,8 +522,10 @@ impl Default for EnrichmentConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchConfig {
-    pub fulltext_enabled: bool,
-    pub semantic_enabled: bool,
+    pub body_enabled: bool,
+    pub grep_body: bool,
+    pub fulltext: FulltextLanes,
+    pub vector: VectorLanes,
     pub rrf_k: f64,
     pub name_weight: f64,
     pub directory_weight: f64,
@@ -406,8 +541,10 @@ pub struct SearchConfig {
 impl Default for SearchConfig {
     fn default() -> Self {
         Self {
-            fulltext_enabled: true,
-            semantic_enabled: true,
+            body_enabled: false,
+            grep_body: false,
+            fulltext: FulltextLanes::default(),
+            vector: VectorLanes::default(),
             rrf_k: 60.0,
             name_weight: 8.0,
             directory_weight: 5.0,
@@ -448,7 +585,17 @@ mod tests {
 
     #[test]
     fn default_config_is_valid() {
-        Config::default().validate().unwrap();
+        let config = Config::default();
+        config.validate().unwrap();
+        assert!(!config.index.body.enabled);
+        assert!(config.index.fulltext.name);
+        assert!(!config.index.fulltext.body);
+        assert!(!config.index.vector.identity);
+        assert!(!config.extraction.ocr);
+        assert_eq!(config.extraction.ocr_languages, ["chi_sim", "eng"]);
+        assert!(!config.search.body_enabled);
+        assert_eq!(config.storage.engine, StorageEngine::RocksDb);
+        assert_eq!(config.storage.write_batch_size, 1_000);
     }
 
     #[test]
@@ -465,16 +612,53 @@ mod tests {
     }
 
     #[test]
-    fn legacy_index_config_receives_concurrency_defaults() {
+    fn storage_requires_a_nonzero_write_batch() {
+        let mut config = Config::default();
+        config.storage.write_batch_size = 0;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("storage.write_batch_size")
+        );
+    }
+
+    #[test]
+    fn partial_index_config_receives_concurrency_defaults() {
         let config: Config = toml::from_str(
             r#"
                 [index]
-                fulltext = true
-                vector = false
+                [index.fulltext]
+                name = true
             "#,
         )
         .unwrap();
+        assert!(!config.index.body.enabled);
         assert!(config.index.extraction_workers > 0);
         assert_eq!(config.index.queue_capacity, 2);
+    }
+
+    #[test]
+    fn body_dependent_features_require_body_indexing() {
+        let mut config = Config::default();
+        config.index.fulltext.body = true;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("index.body")
+        );
+
+        config.index.fulltext.body = false;
+        config.search.body_enabled = true;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("index.body")
+        );
     }
 }

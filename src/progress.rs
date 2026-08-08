@@ -121,9 +121,13 @@ impl ProgressTracker {
     }
 
     pub fn unchanged(&self) {
+        self.unchanged_by(1);
+    }
+
+    pub fn unchanged_by(&self, count: usize) {
         self.update(|state| {
-            state.unchanged += 1;
-            state.completed += 1;
+            state.unchanged += count;
+            state.completed += count;
         });
     }
 
