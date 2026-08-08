@@ -8,6 +8,7 @@ pub mod extractor;
 pub mod indexer;
 pub mod install;
 pub mod llm;
+pub mod mcp;
 pub mod model;
 pub mod progress;
 pub mod runtime;

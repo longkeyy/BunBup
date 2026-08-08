@@ -1,0 +1,13 @@
+[Unit]
+Description=BunBup central MCP service
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/bunbup server run --config /etc/bunbup/server.toml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

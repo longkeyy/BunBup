@@ -64,6 +64,30 @@ struct ConfigKeySpec {
 
 const SETTING_SPECS: &[ConfigKeySpec] = &[
     ConfigKeySpec {
+        key: "services.token",
+        aliases: &["mcp.token"],
+        values: "string",
+        description: "Project MCP token; an empty token allows anonymous access.",
+    },
+    ConfigKeySpec {
+        key: "services.bind",
+        aliases: &["mcp.bind"],
+        values: "IP address",
+        description: "Default MCP HTTP listen address.",
+    },
+    ConfigKeySpec {
+        key: "services.port",
+        aliases: &["mcp.port"],
+        values: "1..65535",
+        description: "Last successful or configured MCP HTTP port.",
+    },
+    ConfigKeySpec {
+        key: "watch.interval_secs",
+        aliases: &["watch.interval"],
+        values: "integer > 0",
+        description: "Seconds between automatic scans.",
+    },
+    ConfigKeySpec {
         key: "index.body.engine",
         aliases: &["body.engine"],
         values: "xberg | anydoc",
@@ -456,6 +480,18 @@ pub fn config_set(
     })?;
     let mut config = context.load_config()?;
     match spec.key {
+        "services.token" => config.services.token = value.to_string(),
+        "services.bind" => config.services.bind = value.to_string(),
+        "services.port" => {
+            config.services.port = value
+                .parse()
+                .with_context(|| format!("invalid services.port value: {value}"))?
+        }
+        "watch.interval_secs" => {
+            config.watch.interval_secs = value
+                .parse()
+                .with_context(|| format!("invalid watch.interval_secs value: {value}"))?
+        }
         "index.body.engine" => config.index.body.engine = value.parse()?,
         "index.body.fallback" => config.index.body.fallback = parse_bool(value)?,
         "extraction.ocr_languages" => {

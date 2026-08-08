@@ -15,6 +15,7 @@ use crate::model::{
 
 pub type Client = Surreal<Db>;
 
+#[derive(Clone)]
 pub struct Database {
     pub client: Client,
     pub generation: String,
@@ -264,6 +265,21 @@ impl Database {
             .query(
                 "SELECT file_id, path, name, tags, mime_type, metadata, metadata_text, extraction_status, cache_path, content_hash, pipeline_signature, size, modified_ns, capabilities, last_seen_at_ms FROM file",
             )
+            .await?;
+        Ok(response.take(0)?)
+    }
+
+    pub async fn list_files_page(&self, offset: usize, limit: usize) -> Result<Vec<FileSummary>> {
+        let mut response = self
+            .client
+            .query(
+                "SELECT file_id, path, name, tags, mime_type, metadata, metadata_text, \
+                    extraction_status, cache_path, content_hash, pipeline_signature, size, \
+                    modified_ns, capabilities, last_seen_at_ms FROM file \
+                 ORDER BY path START $offset LIMIT $limit",
+            )
+            .bind(("offset", offset))
+            .bind(("limit", limit))
             .await?;
         Ok(response.take(0)?)
     }

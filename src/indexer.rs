@@ -42,6 +42,7 @@ pub struct IndexReport {
 pub struct RunControl {
     pub cancellation: CancellationToken,
     pub progress: Option<ProgressTracker>,
+    pub database: Option<Database>,
 }
 
 impl RunControl {
@@ -49,6 +50,7 @@ impl RunControl {
         Self {
             cancellation,
             progress: Some(progress),
+            database: None,
         }
     }
 }
@@ -94,12 +96,17 @@ pub async fn run_with_control(
         return Ok(report);
     }
 
-    let database = Database::open_or_create_active(
-        &data_dir,
-        config.storage.lock_timeout_secs,
-        config.storage.engine,
-    )
-    .await?;
+    let database = match control.database.clone() {
+        Some(database) => database,
+        None => {
+            Database::open_or_create_active(
+                &data_dir,
+                config.storage.lock_timeout_secs,
+                config.storage.engine,
+            )
+            .await?
+        }
+    };
     report.generation.clone_from(&database.generation);
     report.storage_engine = database.engine.as_str().to_string();
     if let Some(progress) = &control.progress {

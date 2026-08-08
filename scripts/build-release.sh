@@ -89,6 +89,9 @@ package_target() {
   cp "$source" "$package_dir/bunbup$extension"
   package_onnx_runtime "$target" "$package_dir"
   cp "$ROOT_DIR/README.md" "$package_dir/README.md"
+  if [[ "$target" == *linux* ]]; then
+    cp "$ROOT_DIR/scripts/bunbup.service" "$package_dir/bunbup.service"
+  fi
   if [[ "$target" == *windows* ]]; then
     (cd "$DIST_DIR" && zip -qr "$package_name.zip" "$package_name")
   else

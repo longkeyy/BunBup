@@ -566,6 +566,8 @@ pub struct ServicesConfig {
     pub mcp_enabled: bool,
     pub bind: String,
     pub port: u16,
+    pub token: String,
+    pub auto_port: bool,
 }
 
 impl Default for ServicesConfig {
@@ -574,7 +576,9 @@ impl Default for ServicesConfig {
             http_enabled: false,
             mcp_enabled: false,
             bind: "127.0.0.1".into(),
-            port: 19829,
+            port: 10604,
+            token: String::new(),
+            auto_port: true,
         }
     }
 }

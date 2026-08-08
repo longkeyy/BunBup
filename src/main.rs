@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use bunbup::cli::{BodyEngineArg, Cli, Command, ConfigCommand, DaemonCommand, ModelCommand};
+use bunbup::cli::{
+    BodyEngineArg, Cli, Command, ConfigCommand, DaemonCommand, McpCommand, ModelCommand,
+    ServerCommand,
+};
 use bunbup::{
     commands,
     config::{BodyEngine, ProjectContext},
@@ -19,12 +22,20 @@ async fn main() -> Result<()> {
         _ => {}
     }
 
-    let project_dir = cli.project.unwrap_or(std::env::current_dir()?);
+    let shortcut_dir = match &cli.command {
+        Command::Init { directory, .. } => directory.clone(),
+        _ => None,
+    };
+    let project_dir = cli
+        .project
+        .or(shortcut_dir)
+        .unwrap_or(std::env::current_dir()?);
     let context = ProjectContext::new(project_dir, cli.data_dir.map(PathBuf::from))?;
 
     match cli.command {
         Command::Install { .. } | Command::Uninstall { .. } => unreachable!(),
         Command::Init {
+            directory,
             sources,
             body,
             body_engine,
@@ -37,6 +48,11 @@ async fn main() -> Result<()> {
             let body_engine = match body_engine {
                 BodyEngineArg::Xberg => BodyEngine::Xberg,
                 BodyEngineArg::Anydoc => BodyEngine::Anydoc,
+            };
+            let sources = if sources.is_empty() {
+                directory.into_iter().collect()
+            } else {
+                sources
             };
             commands::init(
                 &context,
@@ -120,6 +136,28 @@ async fn main() -> Result<()> {
         Command::Lint => commands::lint(&context).await,
         Command::Model { command } => match command {
             ModelCommand::Pull { llm } => commands::model_pull(&context, llm).await,
+        },
+        Command::Mcp { command } => match command {
+            McpCommand::Stdio => bunbup::mcp::serve_stdio(context).await,
+            McpCommand::Serve { bind, port, token } => {
+                bunbup::mcp::serve_project(context, &bind, port, token).await
+            }
+        },
+        Command::Server { command } => match command {
+            ServerCommand::Add {
+                directory,
+                name,
+                token,
+                config,
+            } => bunbup::mcp::registry_add(&config, directory, name, token).await,
+            ServerCommand::List { config } => bunbup::mcp::registry_list(&config),
+            ServerCommand::Remove { name, config } => bunbup::mcp::registry_remove(&config, &name),
+            ServerCommand::Run { config, bind, port } => {
+                bunbup::mcp::serve_registry(&config, bind, port).await
+            }
+            ServerCommand::Start => bunbup::mcp::system_service("start"),
+            ServerCommand::Stop => bunbup::mcp::system_service("stop"),
+            ServerCommand::Status => bunbup::mcp::system_service("status"),
         },
     }
 }

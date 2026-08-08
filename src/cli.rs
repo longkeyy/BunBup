@@ -6,11 +6,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(name = "bunbup", version, about = "Local-first hybrid file search")]
 pub struct Cli {
     /// Project directory containing .bunbup and .data.
-    #[arg(long, global = true)]
+    #[arg(short = 'p', long, global = true)]
     pub project: Option<PathBuf>,
 
     /// Override the configured data directory.
-    #[arg(long, global = true)]
+    #[arg(short = 'D', long, global = true)]
     pub data_dir: Option<String>,
 
     #[command(subcommand)]
@@ -36,7 +36,10 @@ pub enum Command {
     },
     /// Create project configuration.
     Init {
-        #[arg(long = "source")]
+        /// Use this directory as both project and source (shortcut form).
+        #[arg(value_name = "DIRECTORY")]
+        directory: Option<PathBuf>,
+        #[arg(short = 's', long = "source")]
         sources: Vec<PathBuf>,
         /// Extract and index file bodies with the configured primary engine.
         #[arg(long)]
@@ -141,6 +144,76 @@ pub enum Command {
         #[command(subcommand)]
         command: ModelCommand,
     },
+    /// Serve one project over MCP (stdio, SSE or Streamable HTTP).
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
+    },
+    /// Manage the central multi-index MCP service.
+    #[command(alias = "srv")]
+    Server {
+        #[command(subcommand)]
+        command: ServerCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpCommand {
+    /// Run MCP over stdin/stdout.
+    Stdio,
+    /// Serve Streamable HTTP at /mcp and legacy SSE at /sse.
+    Serve {
+        #[arg(short = 'b', long, default_value = "127.0.0.1")]
+        bind: String,
+        /// Fixed port. Omit to reuse the saved port or select from 10604.
+        #[arg(short = 'P', long)]
+        port: Option<u16>,
+        #[arg(short = 't', long)]
+        token: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServerCommand {
+    /// Add a project to the central registry; initializes it when needed.
+    Add {
+        directory: PathBuf,
+        #[arg(short = 'n', long)]
+        name: Option<String>,
+        #[arg(short = 't', long, default_value = "")]
+        token: String,
+        #[arg(short = 'c', long, default_value = "/etc/bunbup/server.toml")]
+        config: PathBuf,
+    },
+    #[command(alias = "ls")]
+    List {
+        #[arg(short = 'c', long, default_value = "/etc/bunbup/server.toml")]
+        config: PathBuf,
+    },
+    #[command(alias = "rm")]
+    Remove {
+        name: String,
+        #[arg(short = 'c', long, default_value = "/etc/bunbup/server.toml")]
+        config: PathBuf,
+    },
+    /// Run all registered indexes on one port.
+    Run {
+        #[arg(short = 'c', long, default_value = "/etc/bunbup/server.toml")]
+        config: PathBuf,
+        #[arg(short = 'b', long)]
+        bind: Option<String>,
+        #[arg(short = 'P', long)]
+        port: Option<u16>,
+    },
+    /// Start the installed systemd central service.
+    #[command(alias = "up")]
+    Start,
+    /// Stop the installed systemd central service.
+    #[command(alias = "down")]
+    Stop,
+    /// Show the installed systemd central service status.
+    #[command(alias = "st")]
+    Status,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
