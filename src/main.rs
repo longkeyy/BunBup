@@ -35,7 +35,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Install { .. } | Command::Uninstall { .. } => unreachable!(),
         Command::Init {
-            directory,
+            directory: _,
             sources,
             body,
             body_engine,
@@ -48,11 +48,6 @@ async fn main() -> Result<()> {
             let body_engine = match body_engine {
                 BodyEngineArg::Xberg => BodyEngine::Xberg,
                 BodyEngineArg::Anydoc => BodyEngine::Anydoc,
-            };
-            let sources = if sources.is_empty() {
-                directory.into_iter().collect()
-            } else {
-                sources
             };
             commands::init(
                 &context,

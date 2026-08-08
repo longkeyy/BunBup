@@ -74,7 +74,7 @@ bunbup --version
 sudo bunbup uninstall
 ```
 
-`install --force` 会替换目标位置的旧版本。若使用了自定义目录，卸载时传入相同目录，例如 `bunbup uninstall --dir "$HOME/.local/bin"`。发布包中的 `lib/` 包含 Microsoft 官方 ONNX Runtime；安装时会在 Unix 上复制到与安装前缀对应的 `lib/bunbup`（默认 `/usr/local/lib/bunbup`），Windows 上复制到 `bunbup.exe` 同目录，卸载时一并清理。也可以用 `ORT_DYLIB_PATH` 显式指定其它兼容的 ONNX Runtime 动态库。安装和卸载不会删除项目的 `.bunbup`、`.data` 或原始文件。
+`install --force` 会替换目标位置的旧版本。若使用了自定义目录，卸载时传入相同目录，例如 `bunbup uninstall --dir "$HOME/.local/bin"`。发布包中的 `lib/` 包含 Microsoft 官方 ONNX Runtime；安装时会在 Unix 上复制到与安装前缀对应的 `lib/bunbup`（默认 `/usr/local/lib/bunbup`），Windows 上复制到 `bunbup.exe` 同目录，卸载时一并清理。也可以用 `ORT_DYLIB_PATH` 显式指定其它兼容的 ONNX Runtime 动态库。安装和卸载不会删除项目的 `.bunbup`、旧项目的 `.data` 或原始文件。
 
 不安装也可以直接使用解压目录中的 `./bunbup`。最简单的方式是让资料目录同时作为项目目录：
 
@@ -84,6 +84,8 @@ bunbup -p /path/to/documents index
 bunbup -p /path/to/documents search "项目文件名" --explain
 bunbup -p /path/to/documents status
 ```
+
+未指定 `--source` 时，如果项目中存在 `raw/`，BunBup 只索引 `raw/`；否则索引项目当前目录。配置和新建索引统一保存在 `.bunbup/`，不会混入检索结果。
 
 需要把索引放到另一个目录时，`--project`（缩写 `-p`）指定配置和索引所在的项目目录，`--source`（缩写 `-s`）指定实际扫描的资料目录：
 
@@ -96,7 +98,7 @@ bunbup -p "$HOME/bunbup-test" init -s /path/to/documents
 
 | 命令 | 用途 |
 | --- | --- |
-| `bunbup init <目录>` | 以该目录作为项目和数据源进行初始化 |
+| `bunbup init <目录>` | 初始化目录；优先索引其中的 `raw/`，不存在时索引目录本身 |
 | `bunbup -p <项目> init -s <资料目录>` | 将索引与资料目录分开放置 |
 | `bunbup index` | 首次建立索引，之后自动执行增量更新 |
 | `bunbup search "关键词"` | 执行混合检索 |
@@ -167,6 +169,17 @@ bunbup --project /path/to/project index /path/to/one/subtree
 ```
 
 `index` 不要求选择全量或增量：第一次运行会导入全部资料，以后自动跳过未变化文件。指定路径时只更新该路径；不指定路径时扫描所有已配置的数据源，并在完整扫描成功后清理已经不存在的文件记录。
+
+可以在资料目录及其子目录中放置 `.bunignore`，语法与 `.gitignore` 相同，支持注释、目录规则、通配符和 `!` 重新包含：
+
+```gitignore
+*.tmp
+*.bak
+private/
+!private/README.txt
+```
+
+`.bunbup/`、`.data/`、`.bunignore` 和实际索引目录始终不会被索引。已有项目继续使用其 `config.toml` 中记录的 source 和 `.data`，不会自动移动大型索引。
 
 索引时默认显示当前阶段、完成比例、已更新/未变化/失败数量、耗时和 ETA。可以在另一个终端执行 `bunbup status` 查看进度。
 

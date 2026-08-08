@@ -489,7 +489,7 @@ pub async fn registry_add(
         commands::init(
             &context,
             commands::InitOptions {
-                sources: vec![project.clone()],
+                sources: Vec::new(),
                 body: false,
                 body_engine: crate::config::BodyEngine::Xberg,
                 body_fallback: true,

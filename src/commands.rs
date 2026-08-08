@@ -400,6 +400,10 @@ fn display_catalog_value(value: &serde_json::Value) -> String {
 
 fn setting_current_value(config: &Config, key: &str) -> serde_json::Value {
     match key {
+        "services.token" => config.services.token.clone().into(),
+        "services.bind" => config.services.bind.clone().into(),
+        "services.port" => config.services.port.into(),
+        "watch.interval_secs" => config.watch.interval_secs.into(),
         "index.body.engine" => match config.index.body.engine {
             BodyEngine::Xberg => "xberg".into(),
             BodyEngine::Anydoc => "anydoc".into(),

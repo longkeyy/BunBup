@@ -47,8 +47,17 @@ impl ProjectContext {
 
     pub fn default_config(&self) -> Config {
         let mut config = Config::default();
+        config.sources.roots = vec![self.default_source_root()];
         self.apply_runtime_overrides(&mut config);
         config
+    }
+
+    fn default_source_root(&self) -> PathBuf {
+        if self.root.join("raw").is_dir() {
+            PathBuf::from("raw")
+        } else {
+            PathBuf::from(".")
+        }
     }
 
     fn apply_runtime_overrides(&self, config: &mut Config) {
@@ -358,7 +367,7 @@ pub struct StorageConfig {
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
-            data_dir: PathBuf::from(".data"),
+            data_dir: PathBuf::from(".bunbup/data"),
             engine: StorageEngine::RocksDb,
             generation_retention: 2,
             lock_timeout_secs: 30,
@@ -409,12 +418,14 @@ pub struct SourcesConfig {
 impl Default for SourcesConfig {
     fn default() -> Self {
         Self {
-            roots: vec![PathBuf::from("raw"), PathBuf::from("data/raw")],
+            roots: vec![PathBuf::from(".")],
             include_hidden: false,
             follow_symlinks: false,
             max_file_size_mb: 128,
             exclude: vec![
                 ".data".into(),
+                ".bunbup".into(),
+                ".bunignore".into(),
                 ".git".into(),
                 "target".into(),
                 "node_modules".into(),
@@ -599,7 +610,36 @@ mod tests {
         assert_eq!(config.extraction.ocr_languages, ["chi_sim", "eng"]);
         assert!(!config.search.body_enabled);
         assert_eq!(config.storage.engine, StorageEngine::RocksDb);
+        assert_eq!(config.storage.data_dir, PathBuf::from(".bunbup/data"));
         assert_eq!(config.storage.write_batch_size, 1_000);
+        assert!(config.sources.exclude.contains(&".bunbup".to_string()));
+    }
+
+    #[test]
+    fn project_defaults_to_raw_when_present_and_root_otherwise() {
+        let project = tempfile::tempdir().unwrap();
+        let context = ProjectContext::new(project.path().to_path_buf(), None).unwrap();
+        assert_eq!(context.default_config().sources.roots, [PathBuf::from(".")]);
+
+        fs::create_dir(project.path().join("raw")).unwrap();
+        let context = ProjectContext::new(project.path().to_path_buf(), None).unwrap();
+        assert_eq!(
+            context.default_config().sources.roots,
+            [PathBuf::from("raw")]
+        );
+    }
+
+    #[test]
+    fn explicit_legacy_data_directory_is_preserved() {
+        let config: Config = toml::from_str(
+            r#"
+[storage]
+data_dir = ".data"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.storage.data_dir, PathBuf::from(".data"));
     }
 
     #[test]

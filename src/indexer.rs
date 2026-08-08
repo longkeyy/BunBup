@@ -1069,7 +1069,8 @@ fn discover(
             .hidden(!config.sources.include_hidden)
             .follow_links(config.sources.follow_symlinks)
             .git_ignore(true)
-            .git_exclude(true);
+            .git_exclude(true)
+            .add_custom_ignore_filename(".bunignore");
         for entry in builder.build() {
             if control.cancellation.is_cancelled() {
                 break;
@@ -1125,7 +1126,8 @@ fn is_excluded(path: &Path, data_dir: &Path, excludes: &[String]) -> bool {
     }
     path.components().any(|component| {
         let value = component.as_os_str().to_string_lossy();
-        excludes.iter().any(|excluded| excluded == &value)
+        matches!(value.as_ref(), ".bunbup" | ".data" | ".bunignore")
+            || excludes.iter().any(|excluded| excluded == &value)
     })
 }
 
