@@ -597,8 +597,10 @@ pub fn system_service(_action: &str) -> Result<()> {
         if !status.success() {
             bail!("systemctl {_action} bunbup.service failed");
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
-    bail!("central system service management is currently supported on Linux")
+    {
+        bail!("central system service management is currently supported on Linux")
+    }
 }
