@@ -347,7 +347,7 @@ fn install_and_uninstall_in_explicit_directory() -> Result<()> {
 
     let output = Command::new(&executable).arg("--version").output()?;
     assert!(output.status.success());
-    assert!(stdout(&output).contains("bunbup 0.2.0"));
+    assert!(stdout(&output).contains(concat!("bunbup ", env!("CARGO_PKG_VERSION"))));
 
     let output = Command::new(env!("CARGO_BIN_EXE_bunbup"))
         .args(["uninstall", "--dir", install_dir_string.as_ref()])

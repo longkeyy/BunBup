@@ -47,6 +47,70 @@ bunbup -p /data/doc1 mcp serve -b 0.0.0.0 -P 10610 -t 'secret'
 
 现代客户端连接 `http://主机:端口/mcp?token=secret`（Streamable HTTP），旧客户端连接 `http://主机:端口/sse?token=secret`。token 为空时允许匿名访问。
 
+### 将 `192.168.3.19:/data/share` 作为远程 MCP
+
+一个项目单独开放一个端口时使用独立模式，不需要执行 `server add`。下面的命令不会注册 systemd 服务：
+
+```bash
+ssh root@192.168.3.19
+
+# 前台启动，便于先观察日志和验证连接
+bunbup -p /data/share mcp serve \
+  -b 0.0.0.0 \
+  -P 10604 \
+  -t 'replace-with-a-long-random-token'
+```
+
+服务启动后，Streamable HTTP 地址是：
+
+```text
+http://192.168.3.19:10604/mcp?token=replace-with-a-long-random-token
+```
+
+Codex 可以直接添加这个地址：
+
+```bash
+codex mcp add bunbup-share \
+  --url 'http://192.168.3.19:10604/mcp?token=replace-with-a-long-random-token'
+
+codex mcp list
+```
+
+其它支持 Streamable HTTP 的 MCP 客户端选择 `Streamable HTTP` 传输并填写同一个 URL。只支持旧 SSE 的客户端填写：
+
+```text
+http://192.168.3.19:10604/sse?token=replace-with-a-long-random-token
+```
+
+确认前台运行正常后，可以在不注册系统服务的情况下用 `nohup` 保持进程：
+
+```bash
+mkdir -p /data/share/.data/logs /data/share/.data/runtime
+
+nohup bunbup -p /data/share mcp serve \
+  -b 0.0.0.0 \
+  -P 10604 \
+  -t 'replace-with-a-long-random-token' \
+  > /data/share/.data/logs/mcp.log 2>&1 < /dev/null &
+
+echo $! > /data/share/.data/runtime/mcp.pid
+```
+
+检查监听和日志：
+
+```bash
+ss -ltnp | grep 10604
+tail -f /data/share/.data/logs/mcp.log
+```
+
+停止独立 MCP 进程：
+
+```bash
+kill "$(cat /data/share/.data/runtime/mcp.pid)"
+```
+
+HTTP/SSE 进程运行期间会立即执行一次增量扫描，之后按照项目的 `watch.interval_secs` 周期继续扫描；索引更新时仍可检索。token 会保存在项目的 `.bunbup/config.toml` 中，请限制该文件的读取权限。
+
 多个索引可以由一个集中服务统一提供。配置只保存索引清单和 token，索引仍留在各项目目录：
 
 ```bash
