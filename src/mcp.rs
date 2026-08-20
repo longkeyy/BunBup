@@ -372,15 +372,33 @@ async fn sse_message(
     }
 }
 
-fn project_router(runtime: Runtime, token: String, prefix: &str) -> Router {
+fn project_router(runtime: Runtime, token: String, prefix: &str, bind: &str, port: u16) -> Router {
     let server = BunBupMcp { runtime };
+    // rmcp defaults to loopback-only Host validation to prevent DNS rebinding.
+    // A wildcard listener is an explicit remote-service opt-in, so accept the
+    // client's actual Host and rely on the configured token for authorization.
+    let http_config = if bind == "0.0.0.0" || bind == "::" {
+        StreamableHttpServerConfig::default()
+            .with_json_response(true)
+            .disable_allowed_hosts()
+    } else {
+        StreamableHttpServerConfig::default()
+            .with_json_response(true)
+            .with_allowed_hosts([
+                "localhost",
+                "127.0.0.1",
+                "::1",
+                bind,
+                &format!("{bind}:{port}"),
+            ])
+    };
     let stream = StreamableHttpService::new(
         {
             let server = server.clone();
             move || Ok(server.clone())
         },
         LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default().with_json_response(true),
+        http_config,
     );
     let auth = Auth(token.clone());
     let mcp = Router::new()
@@ -435,7 +453,11 @@ pub async fn serve_project(
     let runtime = Runtime::open(context).await?;
     runtime.start_scanner();
     println!("BunBup MCP listening on http://{bind}:{selected}/mcp (legacy SSE: /sse)");
-    axum::serve(listener, project_router(runtime, config.services.token, "")).await?;
+    axum::serve(
+        listener,
+        project_router(runtime, config.services.token, "", bind, selected),
+    )
+    .await?;
     Ok(())
 }
 
@@ -581,7 +603,10 @@ pub async fn serve_registry(path: &Path, bind: Option<String>, port: Option<u16>
         let runtime = Runtime::open(context).await?;
         runtime.start_scanner();
         let prefix = format!("/{}", item.name);
-        router = router.nest(&prefix, project_router(runtime, item.token, &prefix));
+        router = router.nest(
+            &prefix,
+            project_router(runtime, item.token, &prefix, &bind, selected),
+        );
     }
     println!("BunBup central MCP listening on http://{bind}:{selected}/<index>/mcp");
     axum::serve(listener, router).await?;
