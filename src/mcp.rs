@@ -4,8 +4,10 @@ use std::{
     fs,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    pin::Pin,
+    sync::{Arc, Mutex as StdMutex, Weak},
+    task::{Context as TaskContext, Poll},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -27,14 +29,15 @@ use rmcp::{
     model::{ClientJsonRpcMessage, ServerJsonRpcMessage},
     schemars, tool, tool_router,
     transport::{
-        stdio,
+        Transport, stdio,
         streamable_http_server::{
-            StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+            StreamableHttpServerConfig, StreamableHttpService,
+            session::{ServerSseMessage, SessionId, SessionManager, local::LocalSessionManager},
         },
     },
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::{
     cli::SearchMode, commands, config::ProjectContext, database::Database, indexer, search,
@@ -46,6 +49,8 @@ struct Runtime {
     database: Database,
     scan_lock: Arc<Mutex<()>>,
     _project_lock: Arc<fs::File>,
+    session_idle_ttl_secs: u64,
+    max_sessions: usize,
 }
 
 impl Runtime {
@@ -62,10 +67,11 @@ impl Runtime {
         project_lock
             .try_lock_exclusive()
             .context("another daemon or MCP service already owns this project")?;
-        let database = Database::open_or_create_active(
+        let database = Database::open_or_create_active_with_cache(
             &context.data_dir(&config),
             config.storage.lock_timeout_secs,
             config.storage.engine,
+            config.storage.block_cache_mb,
         )
         .await?;
         Ok(Self {
@@ -73,6 +79,8 @@ impl Runtime {
             database,
             scan_lock: Arc::new(Mutex::new(())),
             _project_lock: Arc::new(project_lock),
+            session_idle_ttl_secs: config.services.session_idle_ttl_secs,
+            max_sessions: config.services.max_sessions,
         })
     }
 
@@ -298,13 +306,80 @@ async fn authorize(State(auth): State<Auth>, request: Request<Body>, next: Next)
     next.run(request).await
 }
 
-type Sessions = Arc<RwLock<HashMap<String, mpsc::UnboundedSender<ClientJsonRpcMessage>>>>;
+const SESSION_QUEUE_CAPACITY: usize = 16;
+
+struct SseSession {
+    sender: mpsc::Sender<ClientJsonRpcMessage>,
+    last_activity: Instant,
+    cancel: Option<oneshot::Sender<()>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for SseSession {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
+}
+
+type Sessions = Arc<StdMutex<HashMap<String, SseSession>>>;
+
+struct SessionGuard {
+    sessions: Weak<StdMutex<HashMap<String, SseSession>>>,
+    id: String,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Some(sessions) = self.sessions.upgrade() {
+            sessions.lock().unwrap().remove(&self.id);
+        }
+    }
+}
+
+// Axum drops this stream when the HTTP connection closes, even if no more
+// messages arrive. The guard removes the sender and cancels the MCP service.
+struct SessionStream<S> {
+    inner: Pin<Box<S>>,
+    _guard: SessionGuard,
+}
+
+impl<S: futures::Stream> futures::Stream for SessionStream<S> {
+    type Item = S::Item;
+    fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        self.get_mut().inner.as_mut().poll_next(cx)
+    }
+}
+
 #[derive(Clone)]
 struct SseState {
     server: BunBupMcp,
     sessions: Sessions,
+    permits: Arc<Semaphore>,
+    idle_ttl: Duration,
     token: String,
     base: String,
+}
+
+fn expire_sse_sessions(sessions: &Sessions, idle_ttl: Duration) {
+    sessions.lock().unwrap().retain(|_, session| {
+        session.last_activity.elapsed() < idle_ttl && !session.sender.is_closed()
+    });
+}
+
+fn start_sse_cleanup(sessions: &Sessions, idle_ttl: Duration) {
+    let sessions = Arc::downgrade(sessions);
+    tokio::spawn(async move {
+        let interval = idle_ttl.min(Duration::from_secs(30));
+        loop {
+            tokio::time::sleep(interval).await;
+            let Some(sessions) = sessions.upgrade() else {
+                break;
+            };
+            expire_sse_sessions(&sessions, idle_ttl);
+        }
+    });
 }
 
 async fn sse_open(
@@ -314,14 +389,40 @@ async fn sse_open(
     if !state.token.is_empty() && query.get("token") != Some(&state.token) {
         return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
     }
+    expire_sse_sessions(&state.sessions, state.idle_ttl);
+    let Ok(permit) = state.permits.clone().try_acquire_owned() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "session limit reached").into_response();
+    };
     let id = uuid::Uuid::new_v4().to_string();
-    let (client_tx, client_rx) = mpsc::unbounded::<ClientJsonRpcMessage>();
-    let (server_tx, server_rx) = mpsc::unbounded::<ServerJsonRpcMessage>();
-    state.sessions.write().await.insert(id.clone(), client_tx);
+    let (client_tx, client_rx) = mpsc::channel::<ClientJsonRpcMessage>(SESSION_QUEUE_CAPACITY);
+    let (server_tx, server_rx) = mpsc::channel::<ServerJsonRpcMessage>(SESSION_QUEUE_CAPACITY);
+    let (cancel_tx, mut cancel_rx) = oneshot::channel();
+    state.sessions.lock().unwrap().insert(
+        id.clone(),
+        SseSession {
+            sender: client_tx,
+            last_activity: Instant::now(),
+            cancel: Some(cancel_tx),
+            _permit: permit,
+        },
+    );
     let server = state.server.clone();
+    let task_guard = SessionGuard {
+        sessions: Arc::downgrade(&state.sessions),
+        id: id.clone(),
+    };
     tokio::spawn(async move {
-        if let Ok(service) = server.serve((server_tx, client_rx)).await {
-            let _ = service.waiting().await;
+        let _guard = task_guard;
+        let service = tokio::select! {
+            result = server.serve((server_tx, client_rx)) => result,
+            _ = &mut cancel_rx => return,
+        };
+        if let Ok(service) = service {
+            let cancellation = service.cancellation_token();
+            tokio::select! {
+                _ = service.waiting() => {},
+                _ = &mut cancel_rx => cancellation.cancel(),
+            }
         }
     });
     let endpoint = format!(
@@ -347,9 +448,15 @@ async fn sse_open(
                 .unwrap_or_default(),
         )
     });
-    Sse::new(first.chain(messages))
-        .keep_alive(axum::response::sse::KeepAlive::default())
-        .into_response()
+    Sse::new(SessionStream {
+        inner: Box::pin(first.chain(messages)),
+        _guard: SessionGuard {
+            sessions: Arc::downgrade(&state.sessions),
+            id,
+        },
+    })
+    .keep_alive(axum::response::sse::KeepAlive::default())
+    .into_response()
 }
 
 async fn sse_message(
@@ -363,16 +470,282 @@ async fn sse_message(
     let Some(id) = query.get("sessionId") else {
         return (StatusCode::BAD_REQUEST, "missing sessionId").into_response();
     };
-    let Some(mut sender) = state.sessions.read().await.get(id).cloned() else {
+    let mut sessions = state.sessions.lock().unwrap();
+    let expired = sessions
+        .get(id)
+        .is_some_and(|session| session.last_activity.elapsed() >= state.idle_ttl);
+    if expired {
+        sessions.remove(id);
+        return (StatusCode::GONE, "session expired").into_response();
+    }
+    let Some(session) = sessions.get_mut(id) else {
         return (StatusCode::NOT_FOUND, "unknown session").into_response();
     };
-    match futures::SinkExt::send(&mut sender, message).await {
-        Ok(()) => StatusCode::ACCEPTED.into_response(),
-        Err(_) => (StatusCode::GONE, "session closed").into_response(),
+    // Keep one sender per session: futures channels grant each cloned sender
+    // an extra slot, which would undermine the bound under concurrent POSTs.
+    match session.sender.try_send(message) {
+        Ok(()) => {
+            session.last_activity = Instant::now();
+            StatusCode::ACCEPTED.into_response()
+        }
+        Err(error) if error.is_full() => {
+            (StatusCode::TOO_MANY_REQUESTS, "session queue full").into_response()
+        }
+        Err(_) => {
+            sessions.remove(id);
+            (StatusCode::GONE, "session closed").into_response()
+        }
+    }
+}
+
+struct HttpSession {
+    last_activity: Instant,
+    closing: bool,
+    _permit: OwnedSemaphorePermit,
+}
+
+type LocalTransport = <LocalSessionManager as SessionManager>::Transport;
+
+struct SessionTransport {
+    inner: LocalTransport,
+    entries: Weak<StdMutex<HashMap<SessionId, HttpSession>>>,
+    local: Weak<LocalSessionManager>,
+    id: SessionId,
+}
+
+impl Drop for SessionTransport {
+    fn drop(&mut self) {
+        let entry = self
+            .entries
+            .upgrade()
+            .and_then(|entries| entries.lock().unwrap().remove(&self.id));
+        if let Some(local) = self.local.upgrade() {
+            if let Ok(mut sessions) = local.sessions.try_write() {
+                sessions.remove(&self.id);
+            } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let id = self.id.clone();
+                let local = local.clone();
+                // Hold the permit until the local table has actually released
+                // its handle, even if another request is holding its lock.
+                runtime.spawn(async move {
+                    local.sessions.write().await.remove(&id);
+                    drop(entry);
+                });
+                return;
+            }
+        }
+        drop(entry);
+    }
+}
+
+impl Transport<rmcp::RoleServer> for SessionTransport {
+    type Error = <LocalTransport as Transport<rmcp::RoleServer>>::Error;
+
+    fn send(
+        &mut self,
+        message: ServerJsonRpcMessage,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.inner.send(message)
+    }
+
+    async fn receive(&mut self) -> Option<ClientJsonRpcMessage> {
+        self.inner.receive().await
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        self.inner.close().await
+    }
+}
+
+struct BoundedSessionManager {
+    local: Arc<LocalSessionManager>,
+    entries: Arc<StdMutex<HashMap<SessionId, HttpSession>>>,
+    permits: Arc<Semaphore>,
+    idle_ttl: Duration,
+}
+
+impl BoundedSessionManager {
+    async fn require_active(&self, id: &SessionId) -> std::io::Result<()> {
+        if self.has_session(id).await? {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "session expired or unknown",
+            ))
+        }
+    }
+
+    async fn expire_idle(&self) {
+        let expired = {
+            let mut entries = self.entries.lock().unwrap();
+            entries
+                .iter_mut()
+                .filter_map(|(id, entry)| {
+                    if entry.closing || entry.last_activity.elapsed() >= self.idle_ttl {
+                        entry.closing = true;
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        // Close workers concurrently so an unresponsive worker cannot delay
+        // cleanup of all other expired sessions by a full timeout each.
+        futures::future::join_all(expired.into_iter().map(|id| async move {
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.close_session(&id)).await;
+        }))
+        .await;
+    }
+}
+
+fn start_http_cleanup(manager: &Arc<BoundedSessionManager>) {
+    let manager = Arc::downgrade(manager);
+    tokio::spawn(async move {
+        loop {
+            let Some(current) = manager.upgrade() else {
+                break;
+            };
+            let interval = current.idle_ttl.min(Duration::from_secs(30));
+            drop(current);
+            tokio::time::sleep(interval).await;
+            let Some(current) = manager.upgrade() else {
+                break;
+            };
+            current.expire_idle().await;
+        }
+    });
+}
+
+impl SessionManager for BoundedSessionManager {
+    type Error = std::io::Error;
+    type Transport = SessionTransport;
+
+    async fn create_session(&self) -> std::io::Result<(SessionId, Self::Transport)> {
+        let permit = self.permits.clone().try_acquire_owned().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::WouldBlock, "session limit reached")
+        })?;
+        let (id, transport) = self
+            .local
+            .create_session()
+            .await
+            .map_err(std::io::Error::other)?;
+        self.entries.lock().unwrap().insert(
+            id.clone(),
+            HttpSession {
+                last_activity: Instant::now(),
+                closing: false,
+                _permit: permit,
+            },
+        );
+        let transport = SessionTransport {
+            inner: transport,
+            entries: Arc::downgrade(&self.entries),
+            local: Arc::downgrade(&self.local),
+            id: id.clone(),
+        };
+        Ok((id, transport))
+    }
+
+    async fn initialize_session(
+        &self,
+        id: &SessionId,
+        message: ClientJsonRpcMessage,
+    ) -> std::io::Result<ServerJsonRpcMessage> {
+        self.require_active(id).await?;
+        match self.local.initialize_session(id, message).await {
+            Ok(message) => Ok(message),
+            Err(error) => {
+                let _ = self.close_session(id).await;
+                Err(std::io::Error::other(error))
+            }
+        }
+    }
+
+    async fn has_session(&self, id: &SessionId) -> std::io::Result<bool> {
+        let active = {
+            let mut entries = self.entries.lock().unwrap();
+            match entries.get_mut(id) {
+                Some(entry) if !entry.closing && entry.last_activity.elapsed() < self.idle_ttl => {
+                    entry.last_activity = Instant::now();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !active {
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.close_session(id)).await;
+        }
+        Ok(active)
+    }
+
+    async fn close_session(&self, id: &SessionId) -> std::io::Result<()> {
+        if let Some(entry) = self.entries.lock().unwrap().get_mut(id) {
+            entry.closing = true;
+        }
+        self.local
+            .close_session(id)
+            .await
+            .map_err(std::io::Error::other)?;
+        self.entries.lock().unwrap().remove(id);
+        Ok(())
+    }
+
+    async fn create_stream(
+        &self,
+        id: &SessionId,
+        message: ClientJsonRpcMessage,
+    ) -> std::io::Result<impl futures::Stream<Item = ServerSseMessage> + Send + Sync + 'static>
+    {
+        self.require_active(id).await?;
+        self.local
+            .create_stream(id, message)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn accept_message(
+        &self,
+        id: &SessionId,
+        message: ClientJsonRpcMessage,
+    ) -> std::io::Result<()> {
+        self.require_active(id).await?;
+        self.local
+            .accept_message(id, message)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn create_standalone_stream(
+        &self,
+        id: &SessionId,
+    ) -> std::io::Result<impl futures::Stream<Item = ServerSseMessage> + Send + Sync + 'static>
+    {
+        self.require_active(id).await?;
+        self.local
+            .create_standalone_stream(id)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn resume(
+        &self,
+        id: &SessionId,
+        last_event_id: String,
+    ) -> std::io::Result<impl futures::Stream<Item = ServerSseMessage> + Send + Sync + 'static>
+    {
+        self.require_active(id).await?;
+        self.local
+            .resume(id, last_event_id)
+            .await
+            .map_err(std::io::Error::other)
     }
 }
 
 fn project_router(runtime: Runtime, token: String, prefix: &str, bind: &str, port: u16) -> Router {
+    let idle_ttl = Duration::from_secs(runtime.session_idle_ttl_secs.max(1));
+    let permits = Arc::new(Semaphore::new(runtime.max_sessions.max(1)));
     let server = BunBupMcp { runtime };
     // rmcp defaults to loopback-only Host validation to prevent DNS rebinding.
     // A wildcard listener is an explicit remote-service opt-in, so accept the
@@ -392,21 +765,36 @@ fn project_router(runtime: Runtime, token: String, prefix: &str, bind: &str, por
                 &format!("{bind}:{port}"),
             ])
     };
+    let mut manager = LocalSessionManager::default();
+    manager.session_config.keep_alive = Some(idle_ttl);
+    manager.session_config.channel_capacity = SESSION_QUEUE_CAPACITY;
+    let manager = Arc::new(manager);
+    let manager = Arc::new(BoundedSessionManager {
+        local: manager,
+        entries: Arc::new(StdMutex::new(HashMap::new())),
+        permits: permits.clone(),
+        idle_ttl,
+    });
+    start_http_cleanup(&manager);
     let stream = StreamableHttpService::new(
         {
             let server = server.clone();
             move || Ok(server.clone())
         },
-        LocalSessionManager::default().into(),
+        manager,
         http_config,
     );
     let auth = Auth(token.clone());
     let mcp = Router::new()
         .nest_service("/mcp", stream)
         .layer(middleware::from_fn_with_state(auth, authorize));
+    let sessions = Arc::new(StdMutex::new(HashMap::new()));
+    start_sse_cleanup(&sessions, idle_ttl);
     let sse_state = SseState {
         server,
-        sessions: Arc::new(RwLock::new(HashMap::new())),
+        sessions,
+        permits,
+        idle_ttl,
         token,
         base: prefix.to_string(),
     };
@@ -627,5 +1015,197 @@ pub fn system_service(_action: &str) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
         bail!("central system service management is currently supported on Linux")
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    fn message() -> ClientJsonRpcMessage {
+        serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0", "method": "notifications/initialized"
+        }))
+        .unwrap()
+    }
+
+    fn add_sse_session(
+        sessions: &Sessions,
+        permits: &Arc<Semaphore>,
+        id: &str,
+    ) -> (mpsc::Receiver<ClientJsonRpcMessage>, oneshot::Receiver<()>) {
+        let (sender, receiver) = mpsc::channel(SESSION_QUEUE_CAPACITY);
+        let (cancel, cancelled) = oneshot::channel();
+        sessions.lock().unwrap().insert(
+            id.into(),
+            SseSession {
+                sender,
+                last_activity: Instant::now(),
+                cancel: Some(cancel),
+                _permit: permits.clone().try_acquire_owned().unwrap(),
+            },
+        );
+        (receiver, cancelled)
+    }
+
+    #[tokio::test]
+    async fn dropping_sse_body_releases_session_and_cancels_service() {
+        let sessions = Arc::new(StdMutex::new(HashMap::new()));
+        let permits = Arc::new(Semaphore::new(1));
+        let (_receiver, cancelled) = add_sse_session(&sessions, &permits, "connection");
+        let stream = SessionStream {
+            inner: Box::pin(futures::stream::pending::<()>()),
+            _guard: SessionGuard {
+                sessions: Arc::downgrade(&sessions),
+                id: "connection".into(),
+            },
+        };
+        assert_eq!(permits.available_permits(), 0);
+        drop(stream);
+        assert!(sessions.lock().unwrap().is_empty());
+        assert_eq!(permits.available_permits(), 1);
+        assert!(cancelled.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn sse_expiry_preserves_active_session_and_reclaims_dead_receiver() {
+        let sessions = Arc::new(StdMutex::new(HashMap::new()));
+        let permits = Arc::new(Semaphore::new(3));
+        let (_idle_receiver, expired) = add_sse_session(&sessions, &permits, "idle");
+        let (_active_receiver, mut active) = add_sse_session(&sessions, &permits, "active");
+        let (closed_receiver, closed) = add_sse_session(&sessions, &permits, "closed");
+        sessions
+            .lock()
+            .unwrap()
+            .get_mut("idle")
+            .unwrap()
+            .last_activity = Instant::now() - Duration::from_secs(60);
+        drop(closed_receiver);
+        expire_sse_sessions(&sessions, Duration::from_secs(30));
+        assert!(expired.await.is_ok());
+        assert!(closed.await.is_ok());
+        assert!(active.try_recv().is_err());
+        assert!(sessions.lock().unwrap().contains_key("active"));
+        assert_eq!(sessions.lock().unwrap().len(), 1);
+        assert_eq!(permits.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn sse_queue_does_not_grow_when_client_outpaces_service() {
+        let sessions = Arc::new(StdMutex::new(HashMap::new()));
+        let permits = Arc::new(Semaphore::new(1));
+        let (_receiver, _cancelled) = add_sse_session(&sessions, &permits, "slow");
+        let mut table = sessions.lock().unwrap();
+        let sender = &mut table.get_mut("slow").unwrap().sender;
+        let mut accepted = 0;
+        for _ in 0..1000 {
+            match sender.try_send(message()) {
+                Ok(()) => accepted += 1,
+                Err(error) => assert!(error.is_full()),
+            }
+        }
+        // futures::mpsc grants one reserved slot to its single sender.
+        assert_eq!(accepted, SESSION_QUEUE_CAPACITY + 1);
+    }
+
+    fn http_manager(max_sessions: usize) -> Arc<BoundedSessionManager> {
+        Arc::new(BoundedSessionManager {
+            local: Arc::new(LocalSessionManager::default()),
+            entries: Arc::new(StdMutex::new(HashMap::new())),
+            permits: Arc::new(Semaphore::new(max_sessions)),
+            idle_ttl: Duration::from_secs(30),
+        })
+    }
+
+    #[tokio::test]
+    async fn concurrent_http_admission_obeys_limit_and_delete_releases_slot() {
+        let manager = http_manager(4);
+        let results = futures::future::join_all((0..32).map(|_| {
+            let manager = manager.clone();
+            async move { manager.create_session().await }
+        }))
+        .await;
+        let admitted: Vec<_> = results.into_iter().filter_map(Result::ok).collect();
+        assert_eq!(admitted.len(), 4);
+        assert_eq!(manager.local.sessions.read().await.len(), 4);
+        manager.close_session(&admitted[0].0).await.unwrap();
+        assert!(manager.create_session().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn timed_out_http_close_retains_capacity_until_handle_is_removed() {
+        let manager = http_manager(1);
+        let (id, _transport) = manager.create_session().await.unwrap();
+        let locked = manager.local.sessions.read().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), manager.close_session(&id))
+                .await
+                .is_err()
+        );
+        assert_eq!(manager.permits.available_permits(), 0);
+        assert!(manager.entries.lock().unwrap().contains_key(&id));
+        assert!(manager.create_session().await.is_err());
+        drop(locked);
+        manager.close_session(&id).await.unwrap();
+        assert_eq!(manager.permits.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn transport_drop_holds_capacity_while_local_table_is_locked() {
+        let manager = http_manager(1);
+        let (_id, transport) = manager.create_session().await.unwrap();
+        let locked = manager.local.sessions.read().await;
+        drop(transport);
+        assert_eq!(manager.permits.available_permits(), 0);
+        assert!(manager.create_session().await.is_err());
+        drop(locked);
+        let _permit = tokio::time::timeout(Duration::from_secs(1), manager.permits.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(manager.local.sessions.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn terminated_http_transport_reclaims_session_without_waiting_for_ttl() {
+        let manager = http_manager(1);
+        let (id, transport) = manager.create_session().await.unwrap();
+        drop(transport);
+        assert!(manager.entries.lock().unwrap().is_empty());
+        assert!(!manager.local.sessions.read().await.contains_key(&id));
+        assert_eq!(manager.permits.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn http_ttl_removes_local_handle_and_releases_slot() {
+        let manager = http_manager(1);
+        let (id, _transport) = manager.create_session().await.unwrap();
+        manager
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .last_activity = Instant::now() - Duration::from_secs(60);
+        assert!(!manager.has_session(&id).await.unwrap());
+        assert!(!manager.local.sessions.read().await.contains_key(&id));
+        assert!(manager.entries.lock().unwrap().is_empty());
+        assert!(manager.create_session().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn http_background_expiry_reclaims_abandoned_initialization() {
+        let manager = http_manager(1);
+        let (id, _transport) = manager.create_session().await.unwrap();
+        manager
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .last_activity = Instant::now() - Duration::from_secs(60);
+        manager.expire_idle().await;
+        assert!(manager.local.sessions.read().await.is_empty());
+        assert_eq!(manager.permits.available_permits(), 1);
     }
 }

@@ -99,10 +99,11 @@ pub async fn run_with_control(
     let database = match control.database.clone() {
         Some(database) => database,
         None => {
-            Database::open_or_create_active(
+            Database::open_or_create_active_with_cache(
                 &data_dir,
                 config.storage.lock_timeout_secs,
                 config.storage.engine,
+                config.storage.block_cache_mb,
             )
             .await?
         }

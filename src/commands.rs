@@ -64,6 +64,24 @@ struct ConfigKeySpec {
 
 const SETTING_SPECS: &[ConfigKeySpec] = &[
     ConfigKeySpec {
+        key: "storage.block_cache_mb",
+        aliases: &[],
+        values: "integer > 0 (MiB)",
+        description: "Per-project database block cache capacity; restart running services to apply.",
+    },
+    ConfigKeySpec {
+        key: "services.session_idle_ttl_secs",
+        aliases: &[],
+        values: "integer > 0",
+        description: "MCP session idle timeout in seconds; restart running services to apply.",
+    },
+    ConfigKeySpec {
+        key: "services.max_sessions",
+        aliases: &[],
+        values: "integer > 0",
+        description: "Maximum MCP sessions per project across HTTP transports; restart running services to apply.",
+    },
+    ConfigKeySpec {
         key: "services.token",
         aliases: &["mcp.token"],
         values: "string",
@@ -418,6 +436,9 @@ fn display_catalog_value(value: &serde_json::Value) -> String {
 
 fn setting_current_value(config: &Config, key: &str) -> serde_json::Value {
     match key {
+        "storage.block_cache_mb" => config.storage.block_cache_mb.into(),
+        "services.session_idle_ttl_secs" => config.services.session_idle_ttl_secs.into(),
+        "services.max_sessions" => config.services.max_sessions.into(),
         "services.token" => config.services.token.clone().into(),
         "services.bind" => config.services.bind.clone().into(),
         "services.port" => config.services.port.into(),
@@ -505,6 +526,19 @@ pub fn config_set(
     })?;
     let mut config = context.load_config()?;
     match spec.key {
+        "storage.block_cache_mb" => {
+            config.storage.block_cache_mb =
+                value.parse().context("invalid storage.block_cache_mb")?;
+        }
+        "services.session_idle_ttl_secs" => {
+            config.services.session_idle_ttl_secs = value
+                .parse()
+                .context("invalid services.session_idle_ttl_secs")?;
+        }
+        "services.max_sessions" => {
+            config.services.max_sessions =
+                value.parse().context("invalid services.max_sessions")?;
+        }
         "services.token" => config.services.token = value.to_string(),
         "services.bind" => config.services.bind = value.to_string(),
         "services.port" => {
@@ -978,8 +1012,12 @@ pub async fn grep(
     if !config.search.grep_body {
         bail!("body grep retrieval is disabled; enable search.grep.body");
     }
-    let database =
-        Database::open_active(&context.data_dir(&config), config.storage.lock_timeout_secs).await?;
+    let database = Database::open_active_with_cache(
+        &context.data_dir(&config),
+        config.storage.lock_timeout_secs,
+        config.storage.block_cache_mb,
+    )
+    .await?;
     let files = database.list_files().await?;
     let results =
         search_engine::grep_files(&files, &pattern, fixed, ignore_case, context_lines, limit)?;
@@ -1006,7 +1044,12 @@ pub async fn status(context: &ProjectContext, json: bool) -> Result<()> {
         print_project_status(&report, json)?;
         return Ok(());
     }
-    let database = Database::open_active(&data_dir, config.storage.lock_timeout_secs).await?;
+    let database = Database::open_active_with_cache(
+        &data_dir,
+        config.storage.lock_timeout_secs,
+        config.storage.block_cache_mb,
+    )
+    .await?;
     let database_report = database.status().await?;
     let report = ProjectStatus::ready(index, database_report);
     print_project_status(&report, json)
@@ -1098,7 +1141,12 @@ pub async fn lint(context: &ProjectContext) -> Result<()> {
     config.validate()?;
     let data_dir = context.data_dir(&config);
     let generation = active_generation(&data_dir)?;
-    let database = Database::open_active(&data_dir, config.storage.lock_timeout_secs).await?;
+    let database = Database::open_active_with_cache(
+        &data_dir,
+        config.storage.lock_timeout_secs,
+        config.storage.block_cache_mb,
+    )
+    .await?;
     let files = database.list_files().await?;
     let mut problems = Vec::new();
     for file in &files {

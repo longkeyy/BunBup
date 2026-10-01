@@ -147,6 +147,29 @@ impl Config {
         if self.storage.write_batch_size == 0 {
             bail!("storage.write_batch_size must be greater than zero");
         }
+        if self.storage.block_cache_mb == 0
+            || self
+                .storage
+                .block_cache_mb
+                .checked_mul(1024 * 1024)
+                .is_none()
+        {
+            bail!("storage.block_cache_mb must be positive and fit in bytes");
+        }
+        if self.services.session_idle_ttl_secs == 0
+            || std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(
+                    self.services.session_idle_ttl_secs,
+                ))
+                .is_none()
+        {
+            bail!("services.session_idle_ttl_secs must be positive and fit in a timer");
+        }
+        if self.services.max_sessions == 0
+            || self.services.max_sessions > tokio::sync::Semaphore::MAX_PERMITS
+        {
+            bail!("services.max_sessions must be positive and within the semaphore capacity");
+        }
         if self.sources.max_file_size_mb == 0 {
             bail!("sources.max_file_size_mb must be greater than zero");
         }
@@ -391,6 +414,7 @@ pub struct StorageConfig {
     pub generation_retention: usize,
     pub lock_timeout_secs: u64,
     pub write_batch_size: usize,
+    pub block_cache_mb: usize,
 }
 
 impl Default for StorageConfig {
@@ -401,6 +425,7 @@ impl Default for StorageConfig {
             generation_retention: 2,
             lock_timeout_secs: 30,
             write_batch_size: 1_000,
+            block_cache_mb: 1_024,
         }
     }
 }
@@ -608,6 +633,8 @@ pub struct ServicesConfig {
     pub port: u16,
     pub token: String,
     pub auto_port: bool,
+    pub session_idle_ttl_secs: u64,
+    pub max_sessions: usize,
 }
 
 impl Default for ServicesConfig {
@@ -619,6 +646,8 @@ impl Default for ServicesConfig {
             port: 10604,
             token: String::new(),
             auto_port: true,
+            session_idle_ttl_secs: 1_800,
+            max_sessions: 256,
         }
     }
 }
@@ -626,6 +655,31 @@ impl Default for ServicesConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_config_gets_bounded_cache_and_session_defaults() -> Result<()> {
+        let config: Config = toml::from_str("version = 1\n[storage]\nengine = 'surrealkv'\n")?;
+        config.validate()?;
+        assert_eq!(config.storage.block_cache_mb, 1024);
+        assert_eq!(config.services.session_idle_ttl_secs, 1800);
+        assert_eq!(config.services.max_sessions, 256);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_memory_and_session_limits_are_rejected() {
+        let mut config = Config::default();
+        config.storage.block_cache_mb = 0;
+        assert!(config.validate().is_err());
+        config.storage.block_cache_mb = usize::MAX;
+        assert!(config.validate().is_err());
+        config.storage.block_cache_mb = 1024;
+        config.services.session_idle_ttl_secs = 0;
+        assert!(config.validate().is_err());
+        config.services.session_idle_ttl_secs = 1800;
+        config.services.max_sessions = 0;
+        assert!(config.validate().is_err());
+    }
 
     #[test]
     fn default_config_is_valid() {

@@ -106,7 +106,14 @@ pub async fn search_with_database(
     let data_dir = context.data_dir(config);
     let database = match database {
         Some(database) => database.clone(),
-        None => Database::open_active(&data_dir, config.storage.lock_timeout_secs).await?,
+        None => {
+            Database::open_active_with_cache(
+                &data_dir,
+                config.storage.lock_timeout_secs,
+                config.storage.block_cache_mb,
+            )
+            .await?
+        }
     };
     let candidate_limit = limit.max(config.search.semantic_candidates);
     let mut accumulated = HashMap::<String, Accumulator>::new();

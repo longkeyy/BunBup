@@ -20,6 +20,33 @@ BunBup 是一个用 Rust 编写的本地优先混合文件搜索引擎。它可�
 
 ## MCP 使用
 
+### 内存与会话限制
+
+每个项目的 `.bunbup/config.toml` 支持以下设置，旧配置未填写时也会使用这些默认值：
+
+```toml
+[storage]
+block_cache_mb = 1024
+
+[services]
+session_idle_ttl_secs = 1800
+max_sessions = 256
+```
+
+也可以通过命令修改：
+
+```bash
+bunbup -p /data/share config set storage.block_cache_mb 1024
+bunbup -p /data/share config set services.session_idle_ttl_secs 1800
+bunbup -p /data/share config set services.max_sessions 256
+```
+
+`block_cache_mb` 的单位为 MiB，限制每个项目数据库实例的块缓存容量，适用于 RocksDB 和 SurrealKV；它覆盖数据库按整机内存比例计算的默认值。缓存满时由数据库淘汰条目，不为磁盘块缓存额外设置 TTL。这个参数不是进程总内存上限，数据库写缓冲、索引图、模型、文件提取与分块仍会占用额外内存；多个项目的预算相加。
+
+`session_idle_ttl_secs` 根据客户端请求刷新会话活动时间，SSE 心跳不延长会话；到期后客户端需要重新建立会话。旧 SSE 连接断开后会立即清理。`max_sessions` 限制每个项目的 Streamable HTTP 与旧 SSE 会话总数，消息队列也有固定容量，以便在消息积压时施加背压。
+
+这些设置在启动时读取，修改后须重启对应服务。中央 `server run --config /etc/bunbup/server.toml` 的配置文件是项目注册表；上述设置应写在注册项目的 `.bunbup/config.toml` 中。
+
 MCP 暴露 `search_files`、`list_files`、`read_file` 和 `index_status` 四个只读工具。`read_file` 只接受索引中的 `file_id`，不能读取数据源之外的任意路径。
 
 本地客户端通常使用 stdio：

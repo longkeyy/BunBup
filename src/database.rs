@@ -1,19 +1,62 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use surrealdb::Surreal;
-use surrealdb::engine::local::{Db, RocksDb, SurrealKv};
+use surrealdb::engine::local::Db;
 use surrealdb::types::{RecordId, SurrealValue, Value};
+use surrealdb_core::{cnf::ConfigMap, kvs::Datastore, options::EngineOptions};
+use tokio_util::sync::CancellationToken;
 
-use crate::config::StorageEngine;
+use crate::config::{StorageConfig, StorageEngine};
 use crate::model::{
     ChunkRecord, EmbeddingRecord, FileRecord, FileScanState, FileSummary, StatusReport,
 };
 
 pub type Client = Surreal<Db>;
+
+fn cache_config(block_cache_mb: usize) -> Result<ConfigMap> {
+    let bytes = block_cache_mb
+        .checked_mul(1024 * 1024)
+        .filter(|bytes| *bytes > 0)
+        .context("database block cache capacity must be positive and fit in bytes")?;
+    Ok(ConfigMap::empty()
+        .with_key_value("rocksdb_block_cache_size", bytes.to_string())
+        .with_key_value("surrealkv_block_cache_capacity", bytes.to_string()))
+}
+
+// The 3.2.4 SDK does not expose storage-engine settings. Its path query parameters
+// are prefixed with datastore_, which cannot set the engine-specific cache keys.
+// Keep this adapter isolated and both SurrealDB crates pinned to the same version.
+async fn open_embedded(
+    path: &Path,
+    engine: StorageEngine,
+    block_cache_mb: usize,
+) -> Result<Client> {
+    let datastore = Datastore::builder()
+        .with_config(cache_config(block_cache_mb)?)
+        .build_with_path(&format!("{}:{}", engine.as_str(), path.display()))
+        .await?;
+    let startup = async {
+        datastore.check_version().await?;
+        datastore.bootstrap().await
+    }
+    .await;
+    if let Err(error) = startup {
+        let _ = datastore.shutdown().await;
+        return Err(error);
+    }
+    Ok(Surreal::unstable_from_datastore(
+        CancellationToken::new(),
+        Arc::new(datastore),
+        None,
+        EngineOptions::default(),
+    )
+    .await?)
+}
 
 #[derive(Clone)]
 pub struct Database {
@@ -24,8 +67,21 @@ pub struct Database {
 
 impl Database {
     pub async fn open_active(data_dir: &Path, lock_timeout_secs: u64) -> Result<Self> {
+        Self::open_active_with_cache(
+            data_dir,
+            lock_timeout_secs,
+            StorageConfig::default().block_cache_mb,
+        )
+        .await
+    }
+
+    pub async fn open_active_with_cache(
+        data_dir: &Path,
+        lock_timeout_secs: u64,
+        block_cache_mb: usize,
+    ) -> Result<Self> {
         let generation = active_generation(data_dir)?;
-        Self::open_generation(data_dir, &generation, lock_timeout_secs).await
+        Self::open_generation(data_dir, &generation, lock_timeout_secs, block_cache_mb).await
     }
 
     pub async fn open_or_create_active(
@@ -33,37 +89,55 @@ impl Database {
         lock_timeout_secs: u64,
         preferred_engine: StorageEngine,
     ) -> Result<Self> {
+        Self::open_or_create_active_with_cache(
+            data_dir,
+            lock_timeout_secs,
+            preferred_engine,
+            StorageConfig::default().block_cache_mb,
+        )
+        .await
+    }
+
+    pub async fn open_or_create_active_with_cache(
+        data_dir: &Path,
+        lock_timeout_secs: u64,
+        preferred_engine: StorageEngine,
+        block_cache_mb: usize,
+    ) -> Result<Self> {
         let generation = ensure_active_generation(data_dir, preferred_engine)?;
-        Self::open_generation(data_dir, &generation, lock_timeout_secs).await
+        Self::open_generation(data_dir, &generation, lock_timeout_secs, block_cache_mb).await
     }
 
     pub async fn create_generation(data_dir: &Path, engine: StorageEngine) -> Result<Self> {
         fs::create_dir_all(data_dir.join("generations"))?;
         let generation = format!("gen-{}", now_ms());
         write_generation_engine(data_dir, &generation, engine)?;
-        Self::open_generation(data_dir, &generation, 0).await
+        Self::open_generation(
+            data_dir,
+            &generation,
+            0,
+            StorageConfig::default().block_cache_mb,
+        )
+        .await
     }
 
     async fn open_generation(
         data_dir: &Path,
         generation: &str,
         lock_timeout_secs: u64,
+        block_cache_mb: usize,
     ) -> Result<Self> {
         let engine = generation_engine(data_dir, generation)?;
         let db_path = generation_db_path(data_dir, generation);
         fs::create_dir_all(&db_path)?;
-        let location = db_path.to_string_lossy().into_owned();
         let started = Instant::now();
         let timeout = Duration::from_secs(lock_timeout_secs);
         let client = loop {
-            let result = match engine {
-                StorageEngine::RocksDb => Surreal::new::<RocksDb>(location.clone()).await,
-                StorageEngine::SurrealKv => Surreal::new::<SurrealKv>(location.clone()).await,
-            };
+            let result = open_embedded(&db_path, engine, block_cache_mb).await;
             match result {
                 Ok(client) => break client,
                 Err(error) if database_is_locked(&error) && started.elapsed() < timeout => {
-                    std::thread::sleep(Duration::from_millis(250));
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
                 Err(error) => {
                     return Err(error).with_context(|| {
@@ -83,6 +157,12 @@ impl Database {
             engine,
         };
         database.ensure_schema().await?;
+        eprintln!(
+            "database opened: engine={} block_cache={} MiB generation={}",
+            engine.as_str(),
+            block_cache_mb,
+            generation
+        );
         Ok(database)
     }
 
@@ -368,7 +448,7 @@ impl Database {
     }
 }
 
-fn database_is_locked(error: &surrealdb::Error) -> bool {
+fn database_is_locked(error: &impl std::fmt::Display) -> bool {
     let message = error.to_string().to_ascii_lowercase();
     message.contains("lock")
         && (message.contains("another process")
@@ -456,6 +536,29 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn configured_engines_can_write_and_reopen() -> Result<()> {
+        for engine in [StorageEngine::RocksDb, StorageEngine::SurrealKv] {
+            let temporary = tempfile::tempdir()?;
+            let database =
+                Database::open_or_create_active_with_cache(temporary.path(), 0, engine, 32).await?;
+            database
+                .client
+                .query("CREATE cache_probe:one SET value = 42")
+                .await?
+                .check()?;
+            drop(database);
+            let reopened = Database::open_active_with_cache(temporary.path(), 5, 16).await?;
+            let mut response = reopened
+                .client
+                .query("SELECT VALUE value FROM cache_probe:one")
+                .await?;
+            let values: Vec<i64> = response.take(0)?;
+            assert_eq!(values, vec![42]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn legacy_generation_without_marker_uses_surreal_kv() -> Result<()> {

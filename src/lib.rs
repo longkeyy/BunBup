@@ -1,3 +1,6 @@
+// Embedded SurrealDB startup futures exceed the default query depth on Rust 1.95.
+#![recursion_limit = "256"]
+
 pub mod cli;
 pub mod commands;
 pub mod config;
